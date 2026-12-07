@@ -98,14 +98,158 @@ export function calculateStatistics(
   };
 }
 
+interface NormalizedThresholds {
+  criticalMin: number;
+  warningMin: number;
+  midOptimal: number;
+  warningMax: number;
+  criticalMax: number;
+}
+
+function normalizeThresholds(thresholds: ArenaSettings['thresholds']): NormalizedThresholds {
+  const criticalMin = Number.isFinite(thresholds?.criticalMin) ? thresholds.criticalMin : 25;
+  const warningMin = Math.max(
+    criticalMin + 1,
+    Number.isFinite(thresholds?.warningMin) ? thresholds.warningMin : 32
+  );
+  const warningMax = Math.max(
+    warningMin + 1,
+    Number.isFinite(thresholds?.warningMax) ? thresholds.warningMax : 46
+  );
+  const criticalMax = Math.max(
+    warningMax + 1,
+    Number.isFinite(thresholds?.criticalMax) ? thresholds.criticalMax : 55
+  );
+  const midOptimal = (warningMin + warningMax) / 2;
+  return { criticalMin, warningMin, midOptimal, warningMax, criticalMax };
+}
+
+function getThermalColorStops(norm: NormalizedThresholds): { v: number; rgb: [number, number, number] }[] {
+  return [
+    { v: norm.criticalMin, rgb: [37, 99, 235] },   // #2563eb Blue (thin ice)
+    { v: norm.warningMin, rgb: [6, 182, 212] },    // #06b6d4 Cyan (below target)
+    { v: norm.midOptimal, rgb: [34, 197, 94] },    // #22c55e Emerald (optimal center)
+    { v: norm.warningMax, rgb: [245, 158, 11] },   // #f59e0b Amber (upper target)
+    { v: norm.criticalMax, rgb: [220, 38, 38] },   // #dc2626 Red (thick ice)
+  ];
+}
+
+function getThermalRgb(
+  value: number,
+  stops: { v: number; rgb: [number, number, number] }[]
+): [number, number, number] {
+  if (value <= stops[0].v) return stops[0].rgb;
+  if (value >= stops[stops.length - 1].v) return stops[stops.length - 1].rgb;
+
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (value >= a.v && value <= b.v) {
+      const ratio = (value - a.v) / (b.v - a.v);
+      return [
+        Math.round(a.rgb[0] + (b.rgb[0] - a.rgb[0]) * ratio),
+        Math.round(a.rgb[1] + (b.rgb[1] - a.rgb[1]) * ratio),
+        Math.round(a.rgb[2] + (b.rgb[2] - a.rgb[2]) * ratio),
+      ];
+    }
+  }
+  return stops[2].rgb;
+}
+
+/**
+ * Render smooth IDW (Inverse Distance Weighting) thermal map onto rink bounds
+ */
+function renderHeatmapLayer(
+  ctx: CanvasRenderingContext2D,
+  rinkX: number,
+  rinkY: number,
+  rinkW: number,
+  rinkH: number,
+  points: PointLocation[],
+  measurements: Record<number, number>,
+  norm: NormalizedThresholds
+) {
+  const samples: { x: number; y: number; val: number }[] = [];
+  for (const p of points) {
+    const rawVal = measurements[p.number];
+    if (rawVal !== undefined && rawVal !== null && !isNaN(Number(rawVal))) {
+      samples.push({ x: p.x, y: p.y, val: Number(rawVal) });
+    }
+  }
+  if (samples.length === 0) return;
+
+  const stops = getThermalColorStops(norm);
+  const gridW = 240; // 0.25m resolution along 60m rink
+  const gridH = 120; // 0.25m resolution along 30m rink
+
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = gridW;
+  offCanvas.height = gridH;
+  const offCtx = offCanvas.getContext('2d');
+  if (!offCtx) return;
+
+  const imgData = offCtx.createImageData(gridW, gridH);
+  const data = imgData.data;
+
+  // Smoothing core radius^2 in meters^2 to prevent harsh point spikes
+  const epsilonSq = 0.25;
+
+  for (let gy = 0; gy < gridH; gy++) {
+    const my = ((gy + 0.5) / gridH) * 30;
+    for (let gx = 0; gx < gridW; gx++) {
+      const mx = ((gx + 0.5) / gridW) * 60;
+
+      let weightSum = 0;
+      let valueSum = 0;
+      let exactVal: number | null = null;
+
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        const dx = mx - s.x;
+        const dy = my - s.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < 0.0004) {
+          exactVal = s.val;
+          break;
+        }
+        // Power p = 2.5 => dist^(-2.5) = (distSq + epsilonSq)^(-1.25)
+        const d2 = distSq + epsilonSq;
+        const w = 1 / (d2 * Math.sqrt(Math.sqrt(d2)));
+        weightSum += w;
+        valueSum += w * s.val;
+      }
+
+      const val = exactVal !== null ? exactVal : valueSum / weightSum;
+      const [r, g, b] = getThermalRgb(val, stops);
+      const idx = (gy * gridW + gx) * 4;
+      data[idx] = r;
+      data[idx + 1] = g;
+      data[idx + 2] = b;
+      data[idx + 3] = 255;
+    }
+  }
+
+  offCtx.putImageData(imgData, 0, 0);
+
+  ctx.save();
+  ctx.globalAlpha = 0.52;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(offCanvas, rinkX, rinkY, rinkW, rinkH);
+  ctx.restore();
+}
+
 export async function generateArenaPng(
   settings: ArenaSettings,
   points: PointLocation[],
   measurements: Record<number, number>,
   dateStr: string,
-  lang: Language = 'ru'
+  lang: Language = 'ru',
+  includeHeatmap: boolean = true
 ): Promise<string> {
   const t = translations[lang] || translations.ru;
+  const norm = normalizeThresholds(settings.thresholds);
+  const stops = getThermalColorStops(norm);
   const width = 1600;
   const height = 1100;
 
@@ -147,10 +291,18 @@ export async function generateArenaPng(
 
   ctx.fillStyle = '#38bdf8';
   ctx.font = 'bold 15px system-ui, -apple-system, sans-serif';
-  ctx.fillText(lang === 'lv' ? 'LEDUS KONTROLES SISTĒMA' : lang === 'en' ? 'ICE CONTROL SYSTEM' : 'СИСТЕМА КОНТРОЛЯ ЛЬДА', width - 300, 55);
+  ctx.fillText(
+    lang === 'lv'
+      ? 'LEDUS KONTROLES SISTĒMA'
+      : lang === 'en'
+      ? 'ICE CONTROL SYSTEM'
+      : 'СИСТЕМА КОНТРОЛЯ ЛЬДА',
+    width - 300,
+    55
+  );
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '13px system-ui, -apple-system, sans-serif';
-  ctx.fillText('Bluetooth BLE Caliper', width - 300, 75);
+  ctx.fillText(includeHeatmap ? `BLE Caliper • ${t.heatmapToggle}` : 'Bluetooth BLE Caliper', width - 300, 75);
 
   // --- RINK DRAWING DIMENSIONS ---
   // Hockey rink: 60m x 30m (ratio 2:1)
@@ -172,12 +324,17 @@ export async function generateArenaPng(
   ctx.roundRect(rinkX, rinkY, rinkW, rinkH, cornerRadius);
   ctx.clip();
 
-  // Draw ice
+  // Draw ice base
   ctx.fillStyle = iceGrad;
   ctx.fillRect(rinkX, rinkY, rinkW, rinkH);
 
+  // Draw IDW Thermal Heatmap layer clipped inside the rink (underneath rink markings)
+  if (includeHeatmap) {
+    renderHeatmapLayer(ctx, rinkX, rinkY, rinkW, rinkH, points, measurements, norm);
+  }
+
   // Ice faint grid / reflection lines
-  ctx.strokeStyle = 'rgba(186, 230, 253, 0.4)';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(255, 255, 255, 0.25)' : 'rgba(186, 230, 253, 0.4)';
   ctx.lineWidth = 1;
   for (let gx = rinkX; gx <= rinkX + rinkW; gx += 40) {
     ctx.beginPath();
@@ -190,7 +347,7 @@ export async function generateArenaPng(
   // Red Goal Lines (4.0m from each end)
   const goalLineLeftX = rinkX + 4.0 * scale;
   const goalLineRightX = rinkX + (60 - 4.0) * scale;
-  ctx.strokeStyle = '#ef4444';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(220, 38, 38, 0.85)' : '#ef4444';
   ctx.lineWidth = 2.5;
 
   ctx.beginPath();
@@ -206,7 +363,7 @@ export async function generateArenaPng(
   // Blue Lines (22.86m from ends / attacking zone borders)
   const blueLeftX = rinkX + 22.86 * scale;
   const blueRightX = rinkX + (60 - 22.86) * scale;
-  ctx.strokeStyle = '#2563eb';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(30, 64, 175, 0.85)' : '#2563eb';
   ctx.lineWidth = 6;
 
   ctx.beginPath();
@@ -221,7 +378,7 @@ export async function generateArenaPng(
 
   // Center Red Line (at 30m) with dashed pattern
   const centerLineX = rinkX + 30 * scale;
-  ctx.strokeStyle = '#dc2626';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(185, 28, 28, 0.9)' : '#dc2626';
   ctx.lineWidth = 6;
   ctx.beginPath();
   ctx.moveTo(centerLineX, rinkY);
@@ -240,20 +397,19 @@ export async function generateArenaPng(
 
   // Center Faceoff Circle (R = 4.5m) and dot (at 30m, 15m)
   const centerY = rinkY + 15 * scale;
-  ctx.strokeStyle = '#2563eb';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(30, 64, 175, 0.85)' : '#2563eb';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.arc(centerLineX, centerY, 4.5 * scale, 0, Math.PI * 2);
   ctx.stroke();
 
   // Center Blue Spot (30cm diameter dot)
-  ctx.fillStyle = '#2563eb';
+  ctx.fillStyle = includeHeatmap ? 'rgba(30, 64, 175, 0.9)' : '#2563eb';
   ctx.beginPath();
   ctx.arc(centerLineX, centerY, 0.45 * scale, 0, Math.PI * 2);
   ctx.fill();
 
   // 4 Zone Faceoff Circles & Spots (R = 4.5m)
-  // Distance from end board = 10m, from side board = 8.5m
   const zoneSpotXLeft = rinkX + 10 * scale;
   const zoneSpotXRight = rinkX + 50 * scale;
   const zoneSpotYTop = rinkY + 8.5 * scale;
@@ -265,7 +421,7 @@ export async function generateArenaPng(
     { x: zoneSpotXRight, y: zoneSpotYBottom },
   ];
 
-  ctx.strokeStyle = '#dc2626';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(185, 28, 28, 0.85)' : '#dc2626';
   ctx.lineWidth = 2.5;
   spots.forEach((sp) => {
     ctx.beginPath();
@@ -273,7 +429,7 @@ export async function generateArenaPng(
     ctx.stroke();
 
     // Red spot
-    ctx.fillStyle = '#dc2626';
+    ctx.fillStyle = includeHeatmap ? 'rgba(185, 28, 28, 0.9)' : '#dc2626';
     ctx.beginPath();
     ctx.arc(sp.x, sp.y, 0.4 * scale, 0, Math.PI * 2);
     ctx.fill();
@@ -286,7 +442,7 @@ export async function generateArenaPng(
     { x: rinkX + 35 * scale, y: zoneSpotYTop },
     { x: rinkX + 35 * scale, y: zoneSpotYBottom },
   ];
-  ctx.fillStyle = '#dc2626';
+  ctx.fillStyle = includeHeatmap ? 'rgba(185, 28, 28, 0.9)' : '#dc2626';
   neutralDots.forEach((np) => {
     ctx.beginPath();
     ctx.arc(np.x, np.y, 0.4 * scale, 0, Math.PI * 2);
@@ -294,8 +450,8 @@ export async function generateArenaPng(
   });
 
   // Goal Creases (light blue semi-circle at goal line)
-  ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
-  ctx.strokeStyle = '#dc2626';
+  ctx.fillStyle = includeHeatmap ? 'rgba(255, 255, 255, 0.35)' : 'rgba(56, 189, 248, 0.35)';
+  ctx.strokeStyle = includeHeatmap ? 'rgba(185, 28, 28, 0.9)' : '#dc2626';
   ctx.lineWidth = 2;
 
   // Goal crease left
@@ -312,7 +468,7 @@ export async function generateArenaPng(
 
   ctx.restore(); // restore clipping
 
-  // Boards (Dashed outer border + yellow kick-plate)
+  // Boards (Outer border + yellow kick-plate)
   ctx.save();
   ctx.beginPath();
   ctx.roundRect(rinkX, rinkY, rinkW, rinkH, cornerRadius);
@@ -326,34 +482,68 @@ export async function generateArenaPng(
   ctx.stroke();
   ctx.restore();
 
-  // Zone text markers in rink corners
-  ctx.fillStyle = '#64748b';
+  // Zone text markers in rink corners (with subtle light halo for legibility over heatmap)
+  ctx.save();
   ctx.font = 'bold 13px system-ui, -apple-system, sans-serif';
-  ctx.fillText(t.defendingZone.toUpperCase(), rinkX + 25, rinkY + 30);
-  ctx.fillText(t.attackingZone.toUpperCase(), rinkX + rinkW - 160, rinkY + 30);
-  ctx.fillText(t.neutralZone.toUpperCase(), centerLineX - 45, rinkY + 30);
+  const zoneLabels = [
+    { text: t.defendingZone.toUpperCase(), x: rinkX + 25, y: rinkY + 30 },
+    { text: t.attackingZone.toUpperCase(), x: rinkX + rinkW - 160, y: rinkY + 30 },
+    { text: t.neutralZone.toUpperCase(), x: centerLineX - 45, y: rinkY + 30 },
+  ];
+  zoneLabels.forEach((zl) => {
+    if (includeHeatmap) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 4;
+      ctx.lineJoin = 'round';
+      ctx.strokeText(zl.text, zl.x, zl.y);
+      ctx.fillStyle = '#0f172a';
+    } else {
+      ctx.fillStyle = '#64748b';
+    }
+    ctx.fillText(zl.text, zl.x, zl.y);
+  });
+  ctx.restore();
 
   // --- DRAW MEASUREMENT POINTS & VALUES ---
   points.forEach((p) => {
     const px = rinkX + p.x * scale;
     const py = rinkY + p.y * scale;
     const val = measurements[p.number];
+    const hasVal = val !== undefined && val !== null && !isNaN(Number(val));
     const colorInfo = getPointColor(val, settings.thresholds, lang);
 
-    // Outer circle
+    let borderHex = colorInfo.border;
+    let bgHex = colorInfo.bg;
+    let numTextHex = colorInfo.text;
+
+    if (includeHeatmap && hasVal) {
+      const [r, g, b] = getThermalRgb(Number(val), stops);
+      borderHex = `rgb(${r}, ${g}, ${b})`;
+      bgHex = '#ffffff';
+      numTextHex = '#0f172a';
+    }
+
+    // Outer white halo for crisp contrast over heatmap
     const badgeR = 17;
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.15)';
-    ctx.shadowBlur = 6;
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.28)';
+    ctx.shadowBlur = 7;
     ctx.shadowOffsetY = 2;
 
-    ctx.fillStyle = colorInfo.border;
+    if (includeHeatmap) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.beginPath();
+      ctx.arc(px, py, badgeR + 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = borderHex;
     ctx.beginPath();
     ctx.arc(px, py, badgeR, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = colorInfo.bg;
+    ctx.fillStyle = bgHex;
     ctx.beginPath();
-    ctx.arc(px, py, badgeR - 3, 0, Math.PI * 2);
+    ctx.arc(px, py, badgeR - 3.5, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.shadowColor = 'transparent';
@@ -361,24 +551,38 @@ export async function generateArenaPng(
     ctx.shadowOffsetY = 0;
 
     // Point number inside circle
-    ctx.fillStyle = colorInfo.text;
+    ctx.fillStyle = numTextHex;
     ctx.font = 'bold 15px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(`${p.number}`, px, py);
 
     // Value label plaque above or below point
-    const valueText = val !== undefined ? `${val.toFixed(2)} mm` : '—';
+    const valueText = hasVal ? `${Number(val).toFixed(2)} mm` : '—';
     const tagY = py > rinkY + rinkH - 45 ? py - 32 : py + 32;
 
-    ctx.fillStyle = '#0f172a';
+    ctx.save();
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.32)';
+    ctx.shadowBlur = 5;
+    ctx.shadowOffsetY = 1.5;
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
     ctx.beginPath();
-    ctx.roundRect(px - 38, tagY - 12, 76, 24, 6);
+    ctx.roundRect(px - 39, tagY - 12, 78, 24, 6);
     ctx.fill();
 
-    ctx.fillStyle = colorInfo.border;
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+
+    ctx.strokeStyle = includeHeatmap ? 'rgba(255, 255, 255, 0.85)' : colorInfo.border;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = includeHeatmap ? (hasVal ? '#ffffff' : '#94a3b8') : colorInfo.border;
     ctx.font = 'bold 12px system-ui, -apple-system, sans-serif';
     ctx.fillText(valueText, px, tagY);
+    ctx.restore();
   });
 
   // --- BOTTOM STATISTICS & LEGEND BAR ---
@@ -398,14 +602,21 @@ export async function generateArenaPng(
   ctx.fillStyle = '#0f172a';
   ctx.font = 'bold 17px system-ui, -apple-system, sans-serif';
   ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
   ctx.fillText(t.statistics.toUpperCase(), 95, bottomY + 36);
 
   // Stats Columns
   const statItems = [
     { label: t.progress, value: `${stats.count} / ${stats.totalPoints}` },
     { label: t.average, value: stats.avg !== null ? `${stats.avg.toFixed(2)} mm` : '—' },
-    { label: t.minimum, value: stats.min !== null ? `${stats.min.toFixed(2)} mm (№${stats.minPoint})` : '—' },
-    { label: t.maximum, value: stats.max !== null ? `${stats.max.toFixed(2)} mm (№${stats.maxPoint})` : '—' },
+    {
+      label: t.minimum,
+      value: stats.min !== null ? `${stats.min.toFixed(2)} mm (№${stats.minPoint})` : '—',
+    },
+    {
+      label: t.maximum,
+      value: stats.max !== null ? `${stats.max.toFixed(2)} mm (№${stats.maxPoint})` : '—',
+    },
     { label: t.delta, value: stats.delta !== null ? `${stats.delta.toFixed(2)} mm` : '—' },
     { label: t.optimalIce, value: `${stats.optimalPercentage}%` },
   ];
@@ -434,32 +645,139 @@ export async function generateArenaPng(
 
   ctx.fillStyle = '#0f172a';
   ctx.font = 'bold 17px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'left';
   ctx.fillText(t.legend.toUpperCase(), 975, bottomY + 36);
 
-  const legendItems = [
-    { color: '#ef4444', label: `< ${settings.thresholds.criticalMin} mm`, desc: t.criticallyThin },
-    { color: '#f59e0b', label: `${settings.thresholds.criticalMin}–${settings.thresholds.warningMin} mm`, desc: t.belowNormal },
-    { color: '#10b981', label: `${settings.thresholds.warningMin}–${settings.thresholds.warningMax} mm`, desc: t.optimal },
-    { color: '#6366f1', label: `> ${settings.thresholds.warningMax} mm`, desc: t.criticallyThick },
-  ];
-
-  legendItems.forEach((lg, idx) => {
-    const lx = 975 + (idx % 2) * 260;
-    const ly = bottomY + 68 + Math.floor(idx / 2) * 40;
-
-    ctx.fillStyle = lg.color;
-    ctx.beginPath();
-    ctx.arc(lx + 8, ly + 8, 8, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#0f172a';
-    ctx.font = 'bold 14px system-ui, -apple-system, sans-serif';
-    ctx.fillText(lg.label, lx + 26, ly + 12);
-
+  if (includeHeatmap) {
+    // Badge on right side of Legend header
     ctx.fillStyle = '#64748b';
-    ctx.font = '13px system-ui, -apple-system, sans-serif';
-    ctx.fillText(`(${lg.desc})`, lx + 125, ly + 12);
-  });
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(t.heatmapToggle, 1505, bottomY + 35);
+
+    // Continuous thermal gradient bar mapped to configured thresholds
+    const barX = 975;
+    const barY = bottomY + 54;
+    const barW = 530;
+    const barH = 24;
+    const span = norm.criticalMax - norm.criticalMin;
+
+    const grad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
+    stops.forEach((st) => {
+      const offset = Math.max(0, Math.min(1, (st.v - norm.criticalMin) / span));
+      grad.addColorStop(offset, `rgb(${st.rgb[0]}, ${st.rgb[1]}, ${st.rgb[2]})`);
+    });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(barX, barY, barW, barH, 6);
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+
+    // Tick marks and mm threshold labels directly underneath gradient bar
+    const formatNum = (n: number) => (Number.isInteger(n) ? `${n}` : n.toFixed(1));
+    const ticks: { val: number; label: string; align: CanvasTextAlign; priority: number }[] = [
+      { val: norm.criticalMin, label: `≤ ${formatNum(norm.criticalMin)}`, align: 'left', priority: 3 },
+      { val: norm.warningMin, label: `${formatNum(norm.warningMin)}`, align: 'center', priority: 2 },
+      { val: norm.midOptimal, label: `${formatNum(norm.midOptimal)}`, align: 'center', priority: 1 },
+      { val: norm.warningMax, label: `${formatNum(norm.warningMax)}`, align: 'center', priority: 2 },
+      { val: norm.criticalMax, label: `≥ ${formatNum(norm.criticalMax)} mm`, align: 'right', priority: 3 },
+    ];
+
+    const placedX: number[] = [];
+    // Sort by priority descending so outer thresholds and warning bounds always render cleanly
+    const orderedTicks = [...ticks].sort((a, b) => b.priority - a.priority);
+
+    orderedTicks.forEach((tk) => {
+      const ratio = Math.max(0, Math.min(1, (tk.val - norm.criticalMin) / span));
+      const tx = barX + ratio * barW;
+
+      // Avoid overlapping labels if user configured very close thresholds
+      const tooClose = placedX.some((px) => Math.abs(px - tx) < 46);
+      if (tooClose) return;
+      placedX.push(tx);
+
+      // Tick vertical mark
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(tx, barY + barH);
+      ctx.lineTo(tx, barY + barH + 5);
+      ctx.stroke();
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = tk.priority >= 2 ? 'bold 12px system-ui, -apple-system, sans-serif' : '600 11px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = tk.align;
+      ctx.fillText(tk.label, tx, barY + barH + 19);
+    });
+
+    // Bottom semantic summary row
+    const summaryY = bottomY + 126;
+
+    // Left: Thin (Blue)
+    ctx.fillStyle = '#2563eb';
+    ctx.beginPath();
+    ctx.roundRect(barX, summaryY - 10, 12, 12, 3);
+    ctx.fill();
+    ctx.fillStyle = '#334155';
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${t.heatmapThin} (< ${formatNum(norm.criticalMin)} mm)`, barX + 18, summaryY);
+
+    // Center: Optimal (Green)
+    const optLabel = `${t.optimal} (${formatNum(norm.warningMin)}–${formatNum(norm.warningMax)} mm)`;
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    const optW = ctx.measureText(optLabel).width;
+    const optStartX = barX + barW / 2 - (optW + 18) / 2;
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.roundRect(optStartX, summaryY - 10, 12, 12, 3);
+    ctx.fill();
+    ctx.fillStyle = '#334155';
+    ctx.fillText(optLabel, optStartX + 18, summaryY);
+
+    // Right: Thick (Red)
+    const thickLabel = `${t.heatmapThick} (> ${formatNum(norm.criticalMax)} mm)`;
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    const thickW = ctx.measureText(thickLabel).width;
+    const thickSquareX = barX + barW - thickW - 18;
+    ctx.fillStyle = '#dc2626';
+    ctx.beginPath();
+    ctx.roundRect(thickSquareX, summaryY - 10, 12, 12, 3);
+    ctx.fill();
+    ctx.fillStyle = '#334155';
+    ctx.textAlign = 'right';
+    ctx.fillText(thickLabel, barX + barW, summaryY);
+  } else {
+    const legendItems = [
+      { color: '#ef4444', label: `< ${settings.thresholds.criticalMin} mm`, desc: t.criticallyThin },
+      { color: '#f59e0b', label: `${settings.thresholds.criticalMin}–${settings.thresholds.warningMin} mm`, desc: t.belowNormal },
+      { color: '#10b981', label: `${settings.thresholds.warningMin}–${settings.thresholds.warningMax} mm`, desc: t.optimal },
+      { color: '#6366f1', label: `> ${settings.thresholds.warningMax} mm`, desc: t.criticallyThick },
+    ];
+
+    legendItems.forEach((lg, idx) => {
+      const lx = 975 + (idx % 2) * 260;
+      const ly = bottomY + 68 + Math.floor(idx / 2) * 40;
+
+      ctx.fillStyle = lg.color;
+      ctx.beginPath();
+      ctx.arc(lx + 8, ly + 8, 8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 14px system-ui, -apple-system, sans-serif';
+      ctx.fillText(lg.label, lx + 26, ly + 12);
+
+      ctx.fillStyle = '#64748b';
+      ctx.font = '13px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`(${lg.desc})`, lx + 125, ly + 12);
+    });
+  }
 
   return canvas.toDataURL('image/png');
 }

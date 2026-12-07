@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { X, Download, Copy, Check, Sparkles, Loader2 } from 'lucide-react';
+import { X, Download, Copy, Check, Sparkles, Loader2, Flame } from 'lucide-react';
 import { ArenaSettings, PointLocation } from '../types';
 import { generateArenaPng } from '../services/exportImage';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -30,21 +30,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
+  const [includeHeatmap, setIncludeHeatmap] = useState<boolean>(true);
 
   useEffect(() => {
     if (isOpen) {
+      let cancelled = false;
       setLoading(true);
-      generateArenaPng(settings, points, measurements, dateStr, lang)
+      generateArenaPng(settings, points, measurements, dateStr, lang, includeHeatmap)
         .then((url) => {
-          setDataUrl(url);
-          setLoading(false);
+          if (!cancelled) {
+            setDataUrl(url);
+            setLoading(false);
+          }
         })
         .catch((err) => {
           console.error('Failed to generate PNG:', err);
-          setLoading(false);
+          if (!cancelled) {
+            setLoading(false);
+          }
         });
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [isOpen, settings, points, measurements, dateStr, lang]);
+  }, [isOpen, settings, points, measurements, dateStr, lang, includeHeatmap]);
 
   if (!isOpen) return null;
 
@@ -125,9 +134,35 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
         {/* Action buttons */}
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 flex flex-wrap items-center justify-between gap-3">
-          <span className="text-xs text-slate-500 hidden sm:inline">
-            PNG 1600×1100 px (30×60 m)
-          </span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setIncludeHeatmap((prev) => !prev)}
+              className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold border transition ${
+                includeHeatmap
+                  ? 'bg-sky-600/10 border-sky-500/40 text-sky-700 dark:text-sky-300'
+                  : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Flame className={`w-4 h-4 ${includeHeatmap ? 'text-sky-600 dark:text-sky-400' : 'text-slate-400'}`} />
+              <span>{t.heatmapToggle}</span>
+              <span
+                className={`ml-1 inline-flex w-8 h-4.5 items-center rounded-full p-0.5 transition-colors ${
+                  includeHeatmap ? 'bg-sky-600' : 'bg-slate-300 dark:bg-slate-600'
+                }`}
+              >
+                <span
+                  className={`inline-block w-3.5 h-3.5 rounded-full bg-white shadow transform transition-transform ${
+                    includeHeatmap ? 'translate-x-3.5' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+
+            <span className="text-xs text-slate-500 hidden md:inline">
+              PNG 1600×1100 px (30×60 m)
+            </span>
+          </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
             <button

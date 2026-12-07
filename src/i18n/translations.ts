@@ -182,6 +182,9 @@ export interface Translations {
   copied: string;
   generatingImage: string;
   imageGenFailed: string;
+  heatmapToggle: string;
+  heatmapThin: string;
+  heatmapThick: string;
 
   // Notifications & Prompts
   sessionSavedLocally: string;
@@ -386,6 +389,9 @@ export const translations: Record<Language, Translations> = {
     copied: 'Nokopēts starpliktuvē!',
     generatingImage: 'Ģenerē augstas izšķirtspējas attēlu...',
     imageGenFailed: 'Neizdevās izveidot attēlu',
+    heatmapToggle: 'Siltuma karte',
+    heatmapThin: 'Plāns ledus',
+    heatmapThick: 'Biezs ledus',
 
     // Notifications & Prompts
     sessionSavedLocally: 'Sesija saglabāta lokāli un pievienota nosūtīšanas rindai.',
@@ -589,6 +595,9 @@ export const translations: Record<Language, Translations> = {
     copied: 'Copied to clipboard!',
     generatingImage: 'Generating high-resolution diagram...',
     imageGenFailed: 'Failed to generate image',
+    heatmapToggle: 'Thermal Heatmap',
+    heatmapThin: 'Thin ice',
+    heatmapThick: 'Thick ice',
 
     // Notifications & Prompts
     sessionSavedLocally: 'Session saved locally and queued for synchronization.',
@@ -792,6 +801,9 @@ export const translations: Record<Language, Translations> = {
     copied: 'Скопировано в буфер обмена!',
     generatingImage: 'Формирование изображения схемы...',
     imageGenFailed: 'Не удалось создать изображение',
+    heatmapToggle: 'Тепловая карта',
+    heatmapThin: 'Тонкий лёд',
+    heatmapThick: 'Толстый лёд',
 
     // Notifications & Prompts
     sessionSavedLocally: 'Сессия сохранена локально и добавлена в очередь отправки.',
