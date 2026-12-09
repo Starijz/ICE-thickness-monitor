@@ -48,7 +48,6 @@ export const ManualInputModal: React.FC<ManualInputModalProps> = ({
   const [valStr, setValStr] = useState<string>('');
   const [isInitialUntouched, setIsInitialUntouched] = useState<boolean>(false);
   const [showFullGrid, setShowFullGrid] = useState<boolean>(false);
-  const inputRef = useRef<HTMLInputElement>(null);
   const scrollChipsRef = useRef<HTMLDivElement>(null);
 
   const sortedPoints = useMemo(
@@ -75,13 +74,8 @@ export const ManualInputModal: React.FC<ManualInputModalProps> = ({
         setIsInitialUntouched(false);
       }
 
-      // Auto-focus and select input after render
+      // Auto scroll active chip into view without focusing input (prevents system keyboard)
       const timer = setTimeout(() => {
-        if (inputRef.current) {
-          inputRef.current.focus();
-          inputRef.current.select();
-        }
-        // Auto scroll active chip into view
         if (scrollChipsRef.current) {
           const activeChip = scrollChipsRef.current.querySelector(`[data-chip="${pNum}"]`);
           if (activeChip) {
@@ -139,9 +133,6 @@ export const ManualInputModal: React.FC<ManualInputModalProps> = ({
   const handleClear = () => {
     setIsInitialUntouched(false);
     setValStr('');
-    if (inputRef.current) {
-      inputRef.current.focus();
-    }
   };
 
   const handleConfirm = (advanceNext = false) => {
@@ -150,31 +141,6 @@ export const ManualInputModal: React.FC<ManualInputModalProps> = ({
     if (!isNaN(parsed) && parsed >= 0 && parsed <= 200) {
       onSave(Math.round(parsed * 100) / 100, advanceNext);
       if (!advanceNext) {
-        onClose();
-      }
-    }
-  };
-
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setIsInitialUntouched(false);
-    const raw = e.target.value.replace(',', '.');
-    if (raw === '' || /^[0-9]*\.?[0-9]{0,2}$/.test(raw)) {
-      const num = parseFloat(raw);
-      if (raw === '' || isNaN(num) || num <= 200) {
-        setValStr(raw);
-      }
-    }
-  };
-
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' || e.key === 'Tab') {
-      e.preventDefault();
-      handleConfirm(true);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      if (showFullGrid) {
-        setShowFullGrid(false);
-      } else {
         onClose();
       }
     }
@@ -376,16 +342,14 @@ export const ManualInputModal: React.FC<ManualInputModalProps> = ({
           <div className="flex items-center justify-center gap-2 w-full">
             <input
               id="thickness-input"
-              ref={inputRef}
               type="text"
-              inputMode="decimal"
-              pattern="[0-9]*[.,]?[0-9]*"
+              inputMode="none"
+              readOnly
+              tabIndex={-1}
               value={valStr}
-              onChange={handleInputChange}
-              onKeyDown={handleInputKeyDown}
               placeholder="0.00"
               autoComplete="off"
-              className="w-44 text-center text-4xl sm:text-5xl font-mono font-black text-white bg-transparent border-b-2 border-sky-500/60 focus:border-sky-400 focus:outline-none tracking-tight py-0.5"
+              className="w-44 text-center text-4xl sm:text-5xl font-mono font-black text-white bg-transparent border-b-2 border-sky-500/60 focus:outline-none tracking-tight py-0.5 caret-transparent cursor-default select-none"
             />
             <span className="text-sky-400 font-bold text-xl sm:text-2xl select-none">mm</span>
           </div>
@@ -409,7 +373,6 @@ export const ManualInputModal: React.FC<ManualInputModalProps> = ({
               onClick={() => {
                 setIsInitialUntouched(false);
                 setValStr(qp.toFixed(1));
-                if (inputRef.current) inputRef.current.focus();
               }}
               className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-sky-600/30 hover:text-sky-300 text-slate-300 border border-slate-700 shrink-0 transition active:scale-95"
             >

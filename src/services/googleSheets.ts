@@ -5,12 +5,54 @@
  * appending session rows, and offline queue synchronization.
  */
 
-import { MeasurementSession, PointLocation } from '../types';
+import { MeasurementSession, PointLocation, RinkConfig, ThicknessThresholds } from '../types';
+import { DEFAULT_THRESHOLDS } from '../data/defaultPoints';
+import { FMC_27_LAYOUT } from '../config/fmc27';
 import { addToSyncQueue, getSyncQueue, removeFromSyncQueue, updateSyncQueueItem } from '../db/indexedDb';
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 const GOOGLE_OAUTH_SCOPE =
   'https://www.googleapis.com/auth/spreadsheets openid email https://www.googleapis.com/auth/userinfo.email';
+export const DEFAULT_GOOGLE_CLIENT_ID: string =
+  (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID || '';
+export const PRIMARY_ADMIN_EMAIL = 'starijz@gmail.com';
+
+export function isPrimaryAdminEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase();
+}
+
+export const CONFIG_SHEET_TITLE = 'Config';
+const CONFIG_HEADER_ROW = [
+  'RinkId',
+  'RinkName',
+  'SheetNamePattern',
+  'PointsJson',
+  'ThresholdsJson',
+  'IsActive',
+];
+
+export class SheetsAccessError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'SheetsAccessError';
+    this.status = status;
+  }
+}
+
+export function resolveSheetTitle(
+  pattern: string | undefined,
+  year: string | number,
+  fallbackRinkName?: string
+): string {
+  const yearStr = String(year || new Date().getFullYear());
+  const cleanPattern = (pattern || '').trim();
+  if (cleanPattern) {
+    return cleanPattern.replace(/\{year\}/gi, yearStr);
+  }
+  const cleanRink = (fallbackRinkName || '').trim();
+  return cleanRink ? `${yearStr}_${cleanRink}` : yearStr;
+}
 
 const SESSION_TOKEN_KEY = 'ice_gsi_token';
 const SESSION_EXPIRY_KEY = 'ice_gsi_token_exp';
@@ -356,19 +398,437 @@ export async function getSpreadsheetDetails(rawSpreadsheetId: string, accessToke
   if (!res.ok) {
     const errBody = await res.text();
     if (res.status === 404) {
-      throw new Error(`Google Таблица не найдена (404). Проверьте ID: "${spreadsheetId}"`);
+      throw new SheetsAccessError(
+        404,
+        `Google Таблица не найдена (404). Проверьте ID: "${spreadsheetId}"`
+      );
     }
     if (res.status === 403) {
-      throw new Error(`Нет доступа к таблице (403). Убедитесь, что таблица доступна авторизованному Google-аккаунту.`);
+      throw new SheetsAccessError(
+        403,
+        `Нет доступа к таблице (403). Убедитесь, что таблица доступна авторизованному Google-аккаунту.`
+      );
     }
     if (res.status === 401) {
       clearCachedToken();
-      throw new Error(`Токен Google авторизации истек (401). Требуется повторный вход.`);
+      throw new SheetsAccessError(
+        401,
+        `Токен Google авторизации истек (401). Требуется повторный вход.`
+      );
     }
-    throw new Error(`Google Sheets API error (${res.status}): ${errBody}`);
+    throw new SheetsAccessError(res.status, `Google Sheets API error (${res.status}): ${errBody}`);
   }
 
   return await res.json();
+}
+
+/**
+ * Create a brand new Google Spreadsheet for a Venue with a pre-configured Config sheet
+ */
+export async function createArenaSpreadsheet(
+  venueName: string,
+  accessToken: string
+): Promise<{ spreadsheetId: string; title: string }> {
+  const title = (venueName || 'Ice Arena').trim();
+  const createRes = await fetch(SHEETS_API_BASE, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      properties: { title },
+      sheets: [
+        {
+          properties: {
+            title: CONFIG_SHEET_TITLE,
+            gridProperties: { frozenRowCount: 1 },
+          },
+        },
+      ],
+    }),
+  });
+
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    if (createRes.status === 401) clearCachedToken();
+    throw new SheetsAccessError(createRes.status, `Не удалось создать таблицу (${createRes.status}): ${errText}`);
+  }
+
+  const created = await createRes.json();
+  const spreadsheetId = created.spreadsheetId;
+
+  // Write Config header row
+  const headerRange = `'${CONFIG_SHEET_TITLE}'!A1:F1`;
+  await fetch(
+    `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+      headerRange
+    )}?valueInputOption=RAW`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        majorDimension: 'ROWS',
+        values: [CONFIG_HEADER_ROW],
+      }),
+    }
+  );
+
+  return { spreadsheetId, title };
+}
+
+/**
+ * Ensure the 'Config' sheet exists in an existing spreadsheet and has the expected header row
+ */
+export async function ensureConfigSheet(rawSpreadsheetId: string, accessToken: string): Promise<void> {
+  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
+  const details = await getSpreadsheetDetails(spreadsheetId, accessToken);
+  const existingSheets = details.sheets || [];
+  const hasConfig = existingSheets.some(
+    (s: any) => s.properties?.title === CONFIG_SHEET_TITLE
+  );
+
+  if (!hasConfig) {
+    const addRes = await fetch(`${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}:batchUpdate`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [
+          {
+            addSheet: {
+              properties: {
+                title: CONFIG_SHEET_TITLE,
+                gridProperties: { frozenRowCount: 1 },
+              },
+            },
+          },
+        ],
+      }),
+    });
+    if (!addRes.ok) {
+      const errText = await addRes.text();
+      if (addRes.status === 403) {
+        throw new SheetsAccessError(403, 'Нет прав на создание листа Config');
+      }
+      if (!errText.includes('already exists')) {
+        throw new SheetsAccessError(addRes.status, `Не удалось создать лист Config: ${errText}`);
+      }
+    }
+  }
+
+  // Verify/write row 1 header
+  const checkRes = await fetch(
+    `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+      `'${CONFIG_SHEET_TITLE}'!A1:F1`
+    )}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  let needsHeader = true;
+  if (checkRes.ok) {
+    const data = await checkRes.json();
+    const row = data.values?.[0] || [];
+    if (String(row[0] || '').trim().toLowerCase() === 'rinkid') {
+      needsHeader = false;
+    }
+  } else if (checkRes.status === 403) {
+    throw new SheetsAccessError(403, 'Нет доступа к листу Config');
+  }
+
+  if (needsHeader) {
+    const putRes = await fetch(
+      `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+        `'${CONFIG_SHEET_TITLE}'!A1:F1`
+      )}?valueInputOption=RAW`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          majorDimension: 'ROWS',
+          values: [CONFIG_HEADER_ROW],
+        }),
+      }
+    );
+    if (!putRes.ok && putRes.status === 403) {
+      throw new SheetsAccessError(403, 'Нет прав записи в лист Config');
+    }
+  }
+}
+
+function normalizePointsFromConfig(raw: any): PointLocation[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return FMC_27_LAYOUT.map((p) => ({ ...p }));
+  }
+  const fmcByNum = new Map<number, PointLocation>();
+  FMC_27_LAYOUT.forEach((p) => fmcByNum.set(p.number, p));
+
+  const parsed: PointLocation[] = [];
+  raw.forEach((item: any, idx: number) => {
+    const num = Number(item?.number ?? idx + 1);
+    const x = Number(item?.x);
+    const y = Number(item?.y);
+    if (!Number.isFinite(num) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const fmcMatch = fmcByNum.get(num);
+    const zone: 'defending' | 'neutral' | 'attacking' =
+      item?.zone === 'defending' || item?.zone === 'neutral' || item?.zone === 'attacking'
+        ? item.zone
+        : x < 22.86
+        ? 'defending'
+        : x > 37.14
+        ? 'attacking'
+        : 'neutral';
+
+    parsed.push({
+      id: typeof item?.id === 'string' && item.id ? item.id : `pt_${num}`,
+      number: num,
+      name:
+        typeof item?.name === 'string' && item.name.trim()
+          ? item.name.trim()
+          : fmcMatch?.name || `Point ${num}`,
+      x: Math.round(x * 100) / 100,
+      y: Math.round(y * 100) / 100,
+      zone,
+    });
+  });
+
+  if (parsed.length === 0) {
+    return FMC_27_LAYOUT.map((p) => ({ ...p }));
+  }
+  return parsed.sort((a, b) => a.number - b.number);
+}
+
+function normalizeThresholdsFromConfig(raw: any): ThicknessThresholds {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_THRESHOLDS };
+  return {
+    criticalMin: Number.isFinite(Number(raw.criticalMin))
+      ? Number(raw.criticalMin)
+      : DEFAULT_THRESHOLDS.criticalMin,
+    warningMin: Number.isFinite(Number(raw.warningMin))
+      ? Number(raw.warningMin)
+      : DEFAULT_THRESHOLDS.warningMin,
+    optimalMin: Number.isFinite(Number(raw.optimalMin))
+      ? Number(raw.optimalMin)
+      : DEFAULT_THRESHOLDS.optimalMin,
+    warningMax: Number.isFinite(Number(raw.warningMax))
+      ? Number(raw.warningMax)
+      : DEFAULT_THRESHOLDS.warningMax,
+    criticalMax: Number.isFinite(Number(raw.criticalMax))
+      ? Number(raw.criticalMax)
+      : DEFAULT_THRESHOLDS.criticalMax,
+  };
+}
+
+/**
+ * Read all rinks from the Config sheet (single source of truth).
+ * Returns { venueTitle, rinks, hasConfigSheet }. Throws SheetsAccessError(403) if no access.
+ */
+export async function readRinksFromConfig(
+  rawSpreadsheetId: string,
+  accessToken: string
+): Promise<{ venueTitle: string; rinks: RinkConfig[]; hasConfigSheet: boolean }> {
+  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
+  const details = await getSpreadsheetDetails(spreadsheetId, accessToken);
+  const venueTitle = details.properties?.title || '';
+  const hasConfigSheet = (details.sheets || []).some(
+    (s: any) => s.properties?.title === CONFIG_SHEET_TITLE
+  );
+
+  if (!hasConfigSheet) {
+    return { venueTitle, rinks: [], hasConfigSheet: false };
+  }
+
+  const range = `'${CONFIG_SHEET_TITLE}'!A2:F`;
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+    range
+  )}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    if (res.status === 403) {
+      throw new SheetsAccessError(403, 'Нет доступа к таблице (403)');
+    }
+    if (res.status === 401) {
+      clearCachedToken();
+      throw new SheetsAccessError(401, 'Токен истек (401)');
+    }
+    throw new SheetsAccessError(res.status, `Ошибка чтения Config (${res.status}): ${errText}`);
+  }
+
+  const data = await res.json();
+  const rows: any[][] = data.values || [];
+  const rinks: RinkConfig[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.length === 0) continue;
+    const rinkId = String(row[0] || '').trim();
+    const rinkName = String(row[1] || '').trim();
+    if (!rinkId && !rinkName) continue;
+
+    const effectiveId = rinkId || `rink_${i + 1}`;
+    const effectiveName = rinkName || effectiveId;
+    const sheetNamePattern = String(row[2] || '').trim() || `{year}_${effectiveName}`;
+
+    let parsedPoints: PointLocation[] = FMC_27_LAYOUT.map((p) => ({ ...p }));
+    if (row[3]) {
+      try {
+        parsedPoints = normalizePointsFromConfig(JSON.parse(String(row[3])));
+      } catch {
+        parsedPoints = FMC_27_LAYOUT.map((p) => ({ ...p }));
+      }
+    }
+
+    let parsedThresholds: ThicknessThresholds = { ...DEFAULT_THRESHOLDS };
+    if (row[4]) {
+      try {
+        parsedThresholds = normalizeThresholdsFromConfig(JSON.parse(String(row[4])));
+      } catch {
+        parsedThresholds = { ...DEFAULT_THRESHOLDS };
+      }
+    }
+
+    const activeStr = String(row[5] ?? 'TRUE').trim().toLowerCase();
+    const isActive = activeStr !== 'false' && activeStr !== '0' && activeStr !== 'no';
+
+    rinks.push({
+      rinkId: effectiveId,
+      rinkName: effectiveName,
+      sheetNamePattern,
+      points: parsedPoints,
+      thresholds: parsedThresholds,
+      isActive,
+    });
+  }
+
+  return { venueTitle, rinks, hasConfigSheet: true };
+}
+
+/**
+ * Insert or update a Rink row in the Config sheet
+ */
+export async function upsertRinkInConfig(
+  rawSpreadsheetId: string,
+  rink: RinkConfig,
+  accessToken: string
+): Promise<void> {
+  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
+  await ensureConfigSheet(spreadsheetId, accessToken);
+
+  const idsRes = await fetch(
+    `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+      `'${CONFIG_SHEET_TITLE}'!A2:A`
+    )}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (!idsRes.ok) {
+    if (idsRes.status === 403) {
+      throw new SheetsAccessError(403, 'Нет прав на чтение/запись Config (403)');
+    }
+    if (idsRes.status === 401) {
+      clearCachedToken();
+      throw new SheetsAccessError(401, 'Токен истек (401)');
+    }
+  }
+
+  let existingRowNumber: number | null = null;
+  if (idsRes.ok) {
+    const idsData = await idsRes.json();
+    const values: any[][] = idsData.values || [];
+    for (let i = 0; i < values.length; i++) {
+      if (String(values[i]?.[0] || '').trim() === rink.rinkId) {
+        existingRowNumber = i + 2; // 1-indexed, row 1 is header
+        break;
+      }
+    }
+  }
+
+  const serializedPoints = JSON.stringify(
+    [...rink.points]
+      .sort((a, b) => a.number - b.number)
+      .map((p) => ({
+        id: p.id,
+        number: p.number,
+        name: p.name,
+        x: p.x,
+        y: p.y,
+        zone: p.zone,
+      }))
+  );
+  const serializedThresholds = JSON.stringify(rink.thresholds);
+
+  const rowValues = [
+    rink.rinkId,
+    rink.rinkName,
+    rink.sheetNamePattern || `{year}_${rink.rinkName}`,
+    serializedPoints,
+    serializedThresholds,
+    rink.isActive ? 'TRUE' : 'FALSE',
+  ];
+
+  if (existingRowNumber !== null) {
+    const targetRange = `'${CONFIG_SHEET_TITLE}'!A${existingRowNumber}:F${existingRowNumber}`;
+    const putRes = await fetch(
+      `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+        targetRange
+      )}?valueInputOption=RAW`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          majorDimension: 'ROWS',
+          values: [rowValues],
+        }),
+      }
+    );
+    if (!putRes.ok) {
+      const errText = await putRes.text();
+      throw new SheetsAccessError(putRes.status, `Ошибка обновления Config (${putRes.status}): ${errText}`);
+    }
+  } else {
+    const appendRes = await fetch(
+      `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+        `'${CONFIG_SHEET_TITLE}'!A1`
+      )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          majorDimension: 'ROWS',
+          values: [rowValues],
+        }),
+      }
+    );
+    if (!appendRes.ok) {
+      const errText = await appendRes.text();
+      throw new SheetsAccessError(
+        appendRes.status,
+        `Ошибка добавления площадки в Config (${appendRes.status}): ${errText}`
+      );
+    }
+  }
 }
 
 /**
@@ -684,7 +1144,8 @@ export async function syncSessionToGoogleSheets(
   session: MeasurementSession,
   points: PointLocation[],
   rawSpreadsheetId: string,
-  customToken?: string
+  customToken?: string,
+  targetSheetName?: string
 ): Promise<{ success: boolean; message: string; queuedLocally?: boolean; details?: any }> {
   const token = customToken || getCachedToken();
   const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
@@ -724,30 +1185,40 @@ export async function syncSessionToGoogleSheets(
     }
 
     const sessionYear = new Date(session.timestamp).getFullYear().toString();
+    const targetSheetTitle =
+      (session.targetSheetName || targetSheetName || '').trim() || sessionYear;
+    const effectivePoints =
+      session.pointsConfig && session.pointsConfig.length > 0 ? session.pointsConfig : points;
 
     // 1. Get sheets list
     const details = await getSpreadsheetDetails(spreadsheetId, token);
     const existingSheets = details.sheets || [];
-    const yearSheetExists = existingSheets.some(
-      (s: any) => s.properties?.title === sessionYear
+    const targetSheetExists = existingSheets.some(
+      (s: any) => s.properties?.title === targetSheetTitle
     );
 
-    // 2. If year sheet does not exist, create it with standard header ('Email', 'Date', 'Point 1'...)
-    if (!yearSheetExists) {
-      await createYearWorksheetWithHeader(spreadsheetId, sessionYear, points, token);
+    // 2. If worksheet does not exist, create it with standard header ('Email', 'Date', 'Point 1'...)
+    if (!targetSheetExists) {
+      await createYearWorksheetWithHeader(spreadsheetId, targetSheetTitle, effectivePoints, token);
     } else {
       // Make sure existing sheet has header row (migrating old format if needed)
-      await ensureHeaderRow(spreadsheetId, sessionYear, points, token, existingSheets);
+      await ensureHeaderRow(spreadsheetId, targetSheetTitle, effectivePoints, token, existingSheets);
     }
 
     // 3. Append session data
-    const appendResult = await appendSessionRow(spreadsheetId, sessionYear, session, points, token);
+    const appendResult = await appendSessionRow(
+      spreadsheetId,
+      targetSheetTitle,
+      session,
+      effectivePoints,
+      token
+    );
 
     const emailNote = session.userEmail ? ` [${session.userEmail}]` : '';
 
     return {
       success: true,
-      message: `Данные успешно сохранены в Google Таблицу (Лист "${sessionYear}"${emailNote})`,
+      message: `Данные успешно сохранены в Google Таблицу (Лист "${targetSheetTitle}"${emailNote})`,
       details: appendResult,
     };
   } catch (err: any) {
@@ -781,7 +1252,17 @@ export async function processOfflineSyncQueue(
 
   for (const item of queue) {
     try {
-      const res = await syncSessionToGoogleSheets(item.session, points, spreadsheetId, token);
+      const effectivePoints =
+        item.session.pointsConfig && item.session.pointsConfig.length > 0
+          ? item.session.pointsConfig
+          : points;
+      const res = await syncSessionToGoogleSheets(
+        item.session,
+        effectivePoints,
+        spreadsheetId,
+        token,
+        item.session.targetSheetName
+      );
       if (res.success) {
         await removeFromSyncQueue(item.id);
         processed++;

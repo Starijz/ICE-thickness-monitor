@@ -1,5 +1,6 @@
 import { PointLocation, ThicknessThresholds, ArenaSettings } from '../types';
 import { Language } from '../i18n/translations';
+import { FMC_27_LAYOUT } from '../config/fmc27';
 
 export const DEFAULT_THRESHOLDS: ThicknessThresholds = {
   criticalMin: 25, // < 25 mm - Опасно тонкий (Красный)
@@ -253,6 +254,36 @@ const LEGACY_POINT_TRANSLATIONS: Record<string, Record<Language, string>> = {
     lv: 'Laukums pie labajiem vārtiem',
     en: 'Right Slot',
   },
+  'Зона защиты — линия ворот (верх)': {
+    ru: 'Зона защиты — линия ворот (верх)',
+    lv: 'Aizsardzības zona — vārtu līnija (augšā)',
+    en: 'Defending Zone — Goal Line (Upper)',
+  },
+  'Зона защиты — линия ворот (низ)': {
+    ru: 'Зона защиты — линия ворот (низ)',
+    lv: 'Aizsardzības zona — vārtu līnija (apakšā)',
+    en: 'Defending Zone — Goal Line (Lower)',
+  },
+  'Центр — верхний борт': {
+    ru: 'Центр — верхний борт',
+    lv: 'Centrs — augšējā apmale',
+    en: 'Center — Top Boards',
+  },
+  'Центр — нижний борт': {
+    ru: 'Центр — нижний борт',
+    lv: 'Centrs — apakšējā apmale',
+    en: 'Center — Bottom Boards',
+  },
+  'Зона атаки — линия ворот (верх)': {
+    ru: 'Зона атаки — линия ворот (верх)',
+    lv: 'Uzbrukuma zona — vārtu līnija (augšā)',
+    en: 'Attacking Zone — Goal Line (Upper)',
+  },
+  'Зона атаки — линия ворот (низ)': {
+    ru: 'Зона атаки — линия ворот (низ)',
+    lv: 'Uzbrukuma zona — vārtu līnija (apakšā)',
+    en: 'Attacking Zone — Goal Line (Lower)',
+  },
 };
 
 export function getLocalizedPointName(
@@ -263,28 +294,12 @@ export function getLocalizedPointName(
   const num = Number(point.number);
   const rawName = (point.name || '').trim();
 
-  // Check if point name matches any of the standard 25 names in any language
-  const stdEntry = STANDARD_25_NAMES[num];
-  if (stdEntry) {
-    if (
-      !rawName ||
-      rawName === stdEntry.ru ||
-      rawName === stdEntry.lv ||
-      rawName === stdEntry.en ||
-      /^point\s*\d+$/i.test(rawName) ||
-      /^точка\s*№?\d+$/i.test(rawName) ||
-      /^punkts\s*nr\.?\s*\d+$/i.test(rawName)
-    ) {
-      return stdEntry[lang] || stdEntry.ru;
-    }
-  }
-
-  // Check legacy dictionary
+  // Check legacy / explicit dictionary first (handles FMC-27 & 12-point names accurately)
   if (LEGACY_POINT_TRANSLATIONS[rawName]) {
     return LEGACY_POINT_TRANSLATIONS[rawName][lang] || rawName;
   }
 
-  // Check if it matches any other number's standard name
+  // Check if point name matches any of the standard 25 names in any language
   for (const key of Object.keys(STANDARD_25_NAMES)) {
     const entry = STANDARD_25_NAMES[Number(key)];
     if (rawName === entry.ru || rawName === entry.lv || rawName === entry.en) {
@@ -292,9 +307,18 @@ export function getLocalizedPointName(
     }
   }
 
-  if (/^point\s*(\d+)$/i.test(rawName)) {
-    const n = rawName.match(/\d+/)?.[0] || num;
-    return lang === 'lv' ? `Punkts Nr. ${n}` : lang === 'en' ? `Point #${n}` : `Точка №${n}`;
+  // Fallback for generic/blank point names
+  if (
+    !rawName ||
+    /^point\s*\d+$/i.test(rawName) ||
+    /^точка\s*№?\d+$/i.test(rawName) ||
+    /^punkts\s*nr\.?\s*\d+$/i.test(rawName)
+  ) {
+    const stdEntry = STANDARD_25_NAMES[num];
+    if (stdEntry && num <= 25) {
+      return stdEntry[lang] || stdEntry.ru;
+    }
+    return lang === 'lv' ? `Punkts Nr. ${num}` : lang === 'en' ? `Point #${num}` : `Точка №${num}`;
   }
 
   return rawName;
@@ -383,4 +407,5 @@ export const DEFAULT_POINTS = PRESET_STANDARD_25;
 export const POINT_PRESETS = [
   { id: 'standard_25', title: 'Стандартная сетка (25 точек)', points: PRESET_STANDARD_25 },
   { id: 'fast_12', title: 'Экспресс-контроль (12 точек)', points: PRESET_FAST_12 },
+  { id: 'fmc_27', title: 'FMC-27 (27 точек)', points: FMC_27_LAYOUT },
 ];

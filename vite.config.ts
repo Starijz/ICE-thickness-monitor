@@ -19,7 +19,7 @@ export default defineConfig(() => {
           theme_color: '#0284c7',
           background_color: '#0f172a',
           display: 'standalone',
-          orientation: 'landscape',
+          orientation: 'portrait',
           icons: [
             {
               src: '/pwa-192x192.svg',

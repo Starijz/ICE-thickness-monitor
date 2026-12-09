@@ -18,13 +18,17 @@ import {
   CheckCircle2,
   AlertCircle,
   Activity,
-  Globe
+  Globe,
+  RefreshCw,
+  Building2,
+  Unplug,
 } from 'lucide-react';
-import { ArenaSettings } from '../types';
+import { ArenaSettings, UserRole, Venue } from '../types';
 import { DEFAULT_SETTINGS, getLocalizedArenaName } from '../data/defaultPoints';
 import { saveSettings } from '../db/indexedDb';
 import { GoogleSetupGuide } from './GoogleSetupGuide';
 import {
+  PRIMARY_ADMIN_EMAIL,
   getCachedToken,
   getCachedUserEmail,
   fetchUserEmail,
@@ -41,6 +45,12 @@ interface SettingsModalProps {
   onClose: () => void;
   settings: ArenaSettings;
   onSaveSettings: (newSettings: ArenaSettings) => void;
+  userRole?: UserRole;
+  venue?: Venue | null;
+  onOpenVenueSetup?: () => void;
+  onRefreshConfig?: () => Promise<void>;
+  onLeaveVenue?: () => void;
+  onAuthChange?: (email: string | null) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -48,14 +58,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   settings,
   onSaveSettings,
+  userRole = 'admin',
+  venue = null,
+  onOpenVenueSetup,
+  onRefreshConfig,
+  onLeaveVenue,
+  onAuthChange,
 }) => {
   const { t, lang, setLang } = useLanguage();
+  const isOperator = userRole === 'operator';
   const [activeTab, setActiveTab] = useState<'general' | 'sheets' | 'ble' | 'guide'>('general');
   const [formData, setFormData] = useState<ArenaSettings>({ ...settings });
   const [authStatus, setAuthStatus] = useState<string | null>(null);
   const [hasToken, setHasToken] = useState<boolean>(!!getCachedToken());
   const [userEmail, setUserEmail] = useState<string | null>(() => getCachedUserEmail());
   const [testingConnection, setTestingConnection] = useState<boolean>(false);
+  const [refreshingConfig, setRefreshingConfig] = useState<boolean>(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
   useEffect(() => {
@@ -67,10 +85,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setUserEmail(email);
       if (token && !email) {
         fetchUserEmail(token).then((em) => {
-          if (em) setUserEmail(em);
+          if (em) {
+            setUserEmail(em);
+            onAuthChange?.(em);
+          }
         });
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, settings]);
 
   if (!isOpen) return null;
@@ -89,10 +111,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       formData.googleClientId,
       (token, email) => {
         setHasToken(true);
-        if (email) setUserEmail(email);
+        const resolved = email || getCachedUserEmail() || null;
+        if (resolved) setUserEmail(resolved);
+        onAuthChange?.(resolved);
         setAuthStatus(
-          email
-            ? `${t.googleLoginSuccess} (${email})`
+          resolved
+            ? `${t.googleLoginSuccess} (${resolved})`
             : t.googleLoginSuccess
         );
       },
@@ -107,6 +131,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     clearCachedToken();
     setHasToken(false);
     setUserEmail(null);
+    onAuthChange?.(null);
     setAuthStatus(t.notAuthorized);
     setTestResult(null);
   };
@@ -225,17 +250,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {t.tabBle}
           </button>
 
-          <button
-            onClick={() => setActiveTab('guide')}
-            className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 whitespace-nowrap transition ${
-              activeTab === 'guide'
-                ? 'border-sky-600 text-sky-600 dark:text-sky-400'
-                : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            <HelpCircle className="w-4 h-4" />
-            {t.tabGuide}
-          </button>
+          {!isOperator && (
+            <button
+              onClick={() => setActiveTab('guide')}
+              className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 whitespace-nowrap transition ${
+                activeTab === 'guide'
+                  ? 'border-sky-600 text-sky-600 dark:text-sky-400'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <HelpCircle className="w-4 h-4" />
+              {t.tabGuide}
+            </button>
+          )}
         </div>
 
         {/* Tab Content */}
@@ -271,20 +298,73 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                  {t.arenaNameLabel}
-                </label>
-                <input
-                  type="text"
-                  value={getLocalizedArenaName(formData.arenaName, lang)}
-                  onChange={(e) => setFormData({ ...formData, arenaName: e.target.value })}
-                  placeholder={getLocalizedArenaName('', lang)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
+              {/* Venue & Role Info */}
+              <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <Building2 className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      {venue?.venueName || getLocalizedArenaName(formData.arenaName, lang)}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {isOperator ? t.roleOperator : t.roleAdmin}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      {t.chiefAdminLabel}:{' '}
+                      <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                        {PRIMARY_ADMIN_EMAIL}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {!isOperator && onOpenVenueSetup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenVenueSetup();
+                      }}
+                      className="px-3 py-1.5 rounded-xl text-xs font-bold bg-sky-600/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 hover:bg-sky-600/25 transition"
+                    >
+                      {t.setupVenueBtn}
+                    </button>
+                  )}
+                  {onLeaveVenue && venue && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (confirm(t.confirmLeaveVenue)) {
+                          onLeaveVenue();
+                          onClose();
+                        }
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition"
+                    >
+                      <Unplug className="w-3.5 h-3.5" />
+                      <span>{t.leaveVenueBtn}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {/* Thresholds Section */}
+              {!isOperator && (
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                    {t.arenaNameLabel}
+                  </label>
+                  <input
+                    type="text"
+                    value={getLocalizedArenaName(formData.arenaName, lang)}
+                    onChange={(e) => setFormData({ ...formData, arenaName: e.target.value })}
+                    placeholder={getLocalizedArenaName('', lang)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+              )}
+
+              {/* Thresholds Section (Admin only) */}
+              {!isOperator && (
               <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
                 <h4 className="text-sm font-bold text-slate-900 dark:text-white mb-1">
                   {t.thresholdsTitle}
@@ -384,6 +464,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
               </div>
+              )}
             </div>
           )}
 
@@ -451,6 +532,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <Activity className="w-4 h-4" />
                         {testingConnection ? t.testingConnection : t.testConnection}
                       </button>
+
+                      {onRefreshConfig && (
+                        <button
+                          type="button"
+                          disabled={refreshingConfig}
+                          onClick={async () => {
+                            setRefreshingConfig(true);
+                            try {
+                              await onRefreshConfig();
+                            } finally {
+                              setRefreshingConfig(false);
+                            }
+                          }}
+                          className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow transition"
+                        >
+                          <RefreshCw className={`w-4 h-4 ${refreshingConfig ? 'animate-spin' : ''}`} />
+                          <span>{t.syncConfigBtn}</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -491,45 +591,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                  {t.spreadsheetIdLabel}
-                </label>
-                <input
-                  type="text"
-                  value={formData.spreadsheetId}
-                  onChange={(e) => {
-                    const next = { ...formData, spreadsheetId: e.target.value.trim() };
-                    setFormData(next);
-                    saveSettings(next);
-                  }}
-                  placeholder="https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  {t.spreadsheetIdHelp}
-                </p>
-              </div>
+              {!isOperator && (
+                <>
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                      {t.spreadsheetIdLabel}
+                    </label>
+                    <input
+                      type="text"
+                      value={formData.spreadsheetId}
+                      onChange={(e) => {
+                        const next = { ...formData, spreadsheetId: e.target.value.trim() };
+                        setFormData(next);
+                        saveSettings(next);
+                      }}
+                      placeholder="https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      {t.spreadsheetIdHelp}
+                    </p>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                  {t.googleClientIdLabel}
-                </label>
-                <input
-                  type="text"
-                  value={formData.googleClientId}
-                  onChange={(e) => {
-                    const next = { ...formData, googleClientId: e.target.value.trim() };
-                    setFormData(next);
-                    saveSettings(next);
-                  }}
-                  placeholder="xxxx-xxxx.apps.googleusercontent.com"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  {t.googleClientIdHelp}
-                </p>
-              </div>
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                      {t.googleClientIdLabel}
+                    </label>
+                    <input
+                      type="text"
+                      value={formData.googleClientId}
+                      onChange={(e) => {
+                        const next = { ...formData, googleClientId: e.target.value.trim() };
+                        setFormData(next);
+                        saveSettings(next);
+                      }}
+                      placeholder="xxxx-xxxx.apps.googleusercontent.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      {t.googleClientIdHelp}
+                    </p>
+                  </div>
+                </>
+              )}
 
               <div className="bg-slate-50 dark:bg-slate-800/40 p-3.5 rounded-xl text-xs text-slate-600 dark:text-slate-400">
                 <span className="font-bold text-slate-800 dark:text-slate-200 block mb-1">
@@ -572,18 +676,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           {/* TAB 4: STEP-BY-STEP GOOGLE GUIDE */}
-          {activeTab === 'guide' && <GoogleSetupGuide />}
+          {activeTab === 'guide' && !isOperator && <GoogleSetupGuide />}
         </div>
 
         {/* Footer */}
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-between">
-          <button
-            onClick={handleReset}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            {t.resetDefaults}
-          </button>
+          {!isOperator ? (
+            <button
+              onClick={handleReset}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {t.resetDefaults}
+            </button>
+          ) : (
+            <div />
+          )}
 
           <div className="flex items-center gap-2">
             <button

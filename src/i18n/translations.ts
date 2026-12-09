@@ -205,6 +205,54 @@ export interface Translations {
   sessionStarted: string;
   quickPromptSignInTitle: string;
   quickPromptSignInDesc: string;
+
+  // Multi-Rink, Venue, Roles & Invite
+  roleAdmin: string;
+  roleOperator: string;
+  switchRink: string;
+  allRinks: string;
+  selectRinkTitle: string;
+  selectRinkSubtitle: string;
+  addRink: string;
+  rinkNameLabel: string;
+  rinkNamePlaceholder: string;
+  sheetPatternLabel: string;
+  sheetPatternPreview: string;
+  rinkActiveLabel: string;
+  rinkArchivedLabel: string;
+  archiveRink: string;
+  restoreRink: string;
+  resetToFmc27: string;
+  noActiveRinks: string;
+  lastSessionLabel: string;
+  noSessionsYetShort: string;
+  createVenueTitle: string;
+  createVenueSubtitle: string;
+  createNewSpreadsheetBtn: string;
+  useExistingSpreadsheetBtn: string;
+  firstRinkNameLabel: string;
+  createVenueAction: string;
+  creatingVenue: string;
+  operatorJoinTitle: string;
+  operatorJoinSubtitle: string;
+  operatorAccessDenied403: string;
+  retryBtn: string;
+  switchGoogleAccount: string;
+  inviteTitle: string;
+  inviteSubtitle: string;
+  inviteBtn: string;
+  copyLink: string;
+  linkCopied: string;
+  inviteShareHint: string;
+  syncConfigBtn: string;
+  configSynced: string;
+  setupVenueBtn: string;
+  leaveVenueBtn: string;
+  confirmLeaveVenue: string;
+  rinkSavedToConfig: string;
+  configTabRink: string;
+  configTabPoints: string;
+  chiefAdminLabel: string;
 }
 
 export const translations: Record<Language, Translations> = {
@@ -412,6 +460,54 @@ export const translations: Record<Language, Translations> = {
     sessionStarted: 'Sākta jauna mērījumu sesija',
     quickPromptSignInTitle: 'Pieslēgties Google Izklājlapai?',
     quickPromptSignInDesc: 'Lai mērījumu dati tiktu automātiski ierakstīti jūsu tabulā, autorizējieties ar Google kontu.',
+
+    // Multi-Rink, Venue, Roles & Invite
+    roleAdmin: 'Galvenais (Admin)',
+    roleOperator: 'Operators',
+    switchRink: 'Izvēlēties laukumu',
+    allRinks: 'Visi laukumi',
+    selectRinkTitle: 'Ledus laukuma izvēle',
+    selectRinkSubtitle: 'Izvēlieties laukumu darbam ar mērījumiem un sliekšņiem',
+    addRink: 'Pievienot laukumu',
+    rinkNameLabel: 'Laukuma nosaukums',
+    rinkNamePlaceholder: 'Piem., Rink 1 vai Galvenais ledus',
+    sheetPatternLabel: 'Google lapas nosaukuma šablons',
+    sheetPatternPreview: 'Lapas nosaukums būs',
+    rinkActiveLabel: 'Aktīvs (redzams operatoriem)',
+    rinkArchivedLabel: 'Paslēpts (arhīvā)',
+    archiveRink: 'Paslēpt laukumu',
+    restoreRink: 'Atjaunot laukumu',
+    resetToFmc27: 'Atiestatīt uz FMC-27',
+    noActiveRinks: 'Konfigurācijā nav neviena aktīva laukuma.',
+    lastSessionLabel: 'Pēdējais mērījums',
+    noSessionsYetShort: 'Nav mērījumu',
+    createVenueTitle: 'Izveidot arēnu',
+    createVenueSubtitle: 'Piesaistiet Google izklājlapu arēnas datu un laukumu glabāšanai',
+    createNewSpreadsheetBtn: 'Izveidot jaunu Google tabulu',
+    useExistingSpreadsheetBtn: 'Norādīt esošu tabulu',
+    firstRinkNameLabel: 'Pirmā laukuma nosaukums',
+    createVenueAction: 'Izveidot arēnu un saglabāt',
+    creatingVenue: 'Izveido arēnu...',
+    operatorJoinTitle: 'Pievienošanās arēnai',
+    operatorJoinSubtitle: 'Autorizējieties ar Google kontu, lai ielādētu arēnas laukumus',
+    operatorAccessDenied403: 'Lūdziet Galvenajam piešķirt jums piekļuvi šai Google tabulai.',
+    retryBtn: 'Atkārtot',
+    switchGoogleAccount: 'Mainīt Google kontu',
+    inviteTitle: 'Uzaicināt operatoru',
+    inviteSubtitle: 'Nosūtiet šo saiti darbiniekiem, lai viņi pievienotos arēnai',
+    inviteBtn: 'Uzaicināt',
+    copyLink: 'Kopēt saiti',
+    linkCopied: 'Saite nokopēta!',
+    inviteShareHint: 'Svarīgi: neaizmirstiet Google tabulā piešķirt operatoram rediģēšanas (Editor) tiesības.',
+    syncConfigBtn: 'Atjaunot no Config',
+    configSynced: 'Laukumu konfigurācija atjaunota',
+    setupVenueBtn: 'Arēnas iestatīšana',
+    leaveVenueBtn: 'Atvienoties no arēnas',
+    confirmLeaveVenue: 'Atvienot šo ierīci no pašreizējās arēnas?',
+    rinkSavedToConfig: 'Laukums saglabāts Google tabulas lapā Config',
+    configTabRink: 'Laukums un sliekšņi',
+    configTabPoints: 'Mērījumu punkti',
+    chiefAdminLabel: 'Galvenais administrators',
   },
 
   en: {
@@ -618,6 +714,54 @@ export const translations: Record<Language, Translations> = {
     sessionStarted: 'New measurement session started',
     quickPromptSignInTitle: 'Sign in to Google Sheets?',
     quickPromptSignInDesc: 'To automatically log measurements into your Google Spreadsheet, sign in with your Google account.',
+
+    // Multi-Rink, Venue, Roles & Invite
+    roleAdmin: 'Chief (Admin)',
+    roleOperator: 'Operator',
+    switchRink: 'Switch Rink',
+    allRinks: 'All Rinks',
+    selectRinkTitle: 'Select Ice Rink',
+    selectRinkSubtitle: 'Choose a rink to load its layout, thresholds, and target sheet',
+    addRink: 'Add Rink',
+    rinkNameLabel: 'Rink Name',
+    rinkNamePlaceholder: 'e.g. Rink 1 or Main Ice',
+    sheetPatternLabel: 'Sheet Name Pattern',
+    sheetPatternPreview: 'Target worksheet name',
+    rinkActiveLabel: 'Active (visible to operators)',
+    rinkArchivedLabel: 'Archived (hidden)',
+    archiveRink: 'Hide Rink',
+    restoreRink: 'Restore Rink',
+    resetToFmc27: 'Reset to FMC-27',
+    noActiveRinks: 'No active rinks found in Config.',
+    lastSessionLabel: 'Last session',
+    noSessionsYetShort: 'No sessions yet',
+    createVenueTitle: 'Create Venue',
+    createVenueSubtitle: 'Connect or create a Google Spreadsheet for this arena',
+    createNewSpreadsheetBtn: 'Create new Google Sheet',
+    useExistingSpreadsheetBtn: 'Use existing Google Sheet',
+    firstRinkNameLabel: 'First Rink Name',
+    createVenueAction: 'Create Venue & Continue',
+    creatingVenue: 'Creating venue...',
+    operatorJoinTitle: 'Join Arena',
+    operatorJoinSubtitle: 'Sign in with Google to load the arena rinks configuration',
+    operatorAccessDenied403: 'Ask the Chief (Admin) to grant your Google account access to this spreadsheet.',
+    retryBtn: 'Retry',
+    switchGoogleAccount: 'Switch Google Account',
+    inviteTitle: 'Invite Operator',
+    inviteSubtitle: 'Share this link with operators so they can join this venue',
+    inviteBtn: 'Invite',
+    copyLink: 'Copy Link',
+    linkCopied: 'Link copied!',
+    inviteShareHint: 'Reminder: share the Google Spreadsheet with the operator’s Google account (Editor access).',
+    syncConfigBtn: 'Refresh Config',
+    configSynced: 'Rinks synced from Config sheet',
+    setupVenueBtn: 'Venue Setup',
+    leaveVenueBtn: 'Disconnect Venue',
+    confirmLeaveVenue: 'Disconnect this device from the current venue?',
+    rinkSavedToConfig: 'Rink saved to Google Sheets Config',
+    configTabRink: 'Rink & Thresholds',
+    configTabPoints: 'Measurement Points',
+    chiefAdminLabel: 'Chief Admin',
   },
 
   ru: {
@@ -824,5 +968,53 @@ export const translations: Record<Language, Translations> = {
     sessionStarted: 'Начата новая сессия измерений',
     quickPromptSignInTitle: 'Войти в Google Таблицы?',
     quickPromptSignInDesc: 'Чтобы замеры автоматически записывались в вашу таблицу, войдите через Google аккаунт.',
+
+    // Multi-Rink, Venue, Roles & Invite
+    roleAdmin: 'Главный (Админ)',
+    roleOperator: 'Оператор',
+    switchRink: 'Выбрать площадку',
+    allRinks: 'Все площадки',
+    selectRinkTitle: 'Выбор площадки',
+    selectRinkSubtitle: 'Выберите площадку для загрузки схемы точек, порогов и листа записи',
+    addRink: 'Добавить площадку',
+    rinkNameLabel: 'Название площадки',
+    rinkNamePlaceholder: 'Например: Rink 1 или Главная арена',
+    sheetPatternLabel: 'Шаблон названия листа Google',
+    sheetPatternPreview: 'Итоговый лист',
+    rinkActiveLabel: 'Активна (видна операторам)',
+    rinkArchivedLabel: 'Скрыта (в архиве)',
+    archiveRink: 'Скрыть площадку',
+    restoreRink: 'Восстановить площадку',
+    resetToFmc27: 'Сбросить к FMC-27',
+    noActiveRinks: 'В листе Config нет активных площадок.',
+    lastSessionLabel: 'Последний замер',
+    noSessionsYetShort: 'Замеров пока нет',
+    createVenueTitle: 'Создать арену',
+    createVenueSubtitle: 'Подключите или создайте единую Google-таблицу для вашей арены',
+    createNewSpreadsheetBtn: 'Создать новую Google-таблицу',
+    useExistingSpreadsheetBtn: 'Указать существующую таблицу',
+    firstRinkNameLabel: 'Название первой площадки',
+    createVenueAction: 'Создать арену и продолжить',
+    creatingVenue: 'Создание арены...',
+    operatorJoinTitle: 'Подключение к арене',
+    operatorJoinSubtitle: 'Авторизуйтесь через Google для загрузки площадок арены',
+    operatorAccessDenied403: 'Попросите Главного открыть доступ к таблице',
+    retryBtn: 'Повторить',
+    switchGoogleAccount: 'Сменить аккаунт Google',
+    inviteTitle: 'Пригласить оператора',
+    inviteSubtitle: 'Отправьте эту ссылку оператору через мессенджер или почту',
+    inviteBtn: 'Пригласить',
+    copyLink: 'Копировать ссылку',
+    linkCopied: 'Ссылка скопирована!',
+    inviteShareHint: 'Не забудьте также открыть доступ (Редактор) к Google-таблице для email оператора.',
+    syncConfigBtn: 'Обновить из Config',
+    configSynced: 'Список площадок обновлён из Config',
+    setupVenueBtn: 'Настройка арены',
+    leaveVenueBtn: 'Отключиться от арены',
+    confirmLeaveVenue: 'Отключить устройство от текущей арены?',
+    rinkSavedToConfig: 'Площадка сохранена в лист Config',
+    configTabRink: 'Площадка и пороги',
+    configTabPoints: 'Точки замера',
+    chiefAdminLabel: 'Главный админ',
   },
 };

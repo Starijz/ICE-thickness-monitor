@@ -16,6 +16,7 @@ interface ExportModalProps {
   points: PointLocation[];
   measurements: Record<number, number>;
   dateStr: string;
+  rinkName?: string;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -25,6 +26,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   points,
   measurements,
   dateStr,
+  rinkName,
 }) => {
   const { t, lang } = useLanguage();
   const [dataUrl, setDataUrl] = useState<string | null>(null);
@@ -36,7 +38,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     if (isOpen) {
       let cancelled = false;
       setLoading(true);
-      generateArenaPng(settings, points, measurements, dateStr, lang, includeHeatmap)
+      generateArenaPng(settings, points, measurements, dateStr, lang, includeHeatmap, rinkName)
         .then((url) => {
           if (!cancelled) {
             setDataUrl(url);
@@ -53,7 +55,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         cancelled = true;
       };
     }
-  }, [isOpen, settings, points, measurements, dateStr, lang, includeHeatmap]);
+  }, [isOpen, settings, points, measurements, dateStr, lang, includeHeatmap, rinkName]);
 
   if (!isOpen) return null;
 
@@ -61,7 +63,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     if (!dataUrl) return;
     const a = document.createElement('a');
     a.href = dataUrl;
-    const safeArena = (settings.arenaName || 'arena').replace(/[^a-zA-Z0-9а-яА-Я_-]/g, '_');
+    const labelBase = rinkName ? `${settings.arenaName || 'arena'}_${rinkName}` : settings.arenaName || 'arena';
+    const safeArena = labelBase.replace(/[^a-zA-Z0-9а-яА-Я_-]/g, '_');
     a.download = `ice_thickness_${safeArena}_${new Date().toISOString().slice(0, 10)}.png`;
     document.body.appendChild(a);
     a.click();

@@ -19,9 +19,30 @@ export interface MeasurementRecord {
   timestamp: string; // ISO string
 }
 
+export type UserRole = 'admin' | 'operator';
+
+export interface Venue {
+  venueId: string;
+  venueName: string;
+  spreadsheetId: string;
+  clientId: string;
+}
+
+export interface RinkConfig {
+  rinkId: string;
+  rinkName: string;
+  sheetNamePattern: string; // e.g. "{year}_Rink1"
+  points: PointLocation[];
+  thresholds: ThicknessThresholds;
+  isActive: boolean;
+}
+
 export interface MeasurementSession {
   id: string;
   arenaName: string;
+  rinkId?: string;
+  rinkName?: string;
+  targetSheetName?: string;
   timestamp: string; // ISO string
   formattedDate: string; // "15.09.2026 17:30"
   measurements: Record<number, number>; // pointNumber -> value in mm

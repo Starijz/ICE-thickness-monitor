@@ -156,19 +156,23 @@ function getThermalRgb(
   return stops[2].rgb;
 }
 
+interface ScalarFieldData {
+  cols: number; // number of cells horizontally (grid width = cols + 1)
+  rows: number; // number of cells vertically (grid height = rows + 1)
+  grid: Float64Array;
+  minVal: number;
+  maxVal: number;
+  step: number;
+  levels: number[];
+}
+
 /**
- * Render smooth IDW (Inverse Distance Weighting) thermal map onto rink bounds
+ * Evaluate smooth IDW scalar field across the 60x30m rink with binomial smoothing
  */
-function renderHeatmapLayer(
-  ctx: CanvasRenderingContext2D,
-  rinkX: number,
-  rinkY: number,
-  rinkW: number,
-  rinkH: number,
+function buildScalarField(
   points: PointLocation[],
-  measurements: Record<number, number>,
-  norm: NormalizedThresholds
-) {
+  measurements: Record<number, number>
+): ScalarFieldData | null {
   const samples: { x: number; y: number; val: number }[] = [];
   for (const p of points) {
     const rawVal = measurements[p.number];
@@ -176,29 +180,21 @@ function renderHeatmapLayer(
       samples.push({ x: p.x, y: p.y, val: Number(rawVal) });
     }
   }
-  if (samples.length === 0) return;
+  if (samples.length === 0) return null;
 
-  const stops = getThermalColorStops(norm);
-  const gridW = 240; // 0.25m resolution along 60m rink
-  const gridH = 120; // 0.25m resolution along 30m rink
+  const cols = 240;
+  const rows = 120;
+  const gw = cols + 1;
+  const gh = rows + 1;
+  let grid = new Float64Array(gw * gh);
 
-  const offCanvas = document.createElement('canvas');
-  offCanvas.width = gridW;
-  offCanvas.height = gridH;
-  const offCtx = offCanvas.getContext('2d');
-  if (!offCtx) return;
+  // Smooth core radius^2 in m^2 and power p = 2.2 to yield organic, flowing contour ovals
+  const epsilonSq = 0.7;
 
-  const imgData = offCtx.createImageData(gridW, gridH);
-  const data = imgData.data;
-
-  // Smoothing core radius^2 in meters^2 to prevent harsh point spikes
-  const epsilonSq = 0.25;
-
-  for (let gy = 0; gy < gridH; gy++) {
-    const my = ((gy + 0.5) / gridH) * 30;
-    for (let gx = 0; gx < gridW; gx++) {
-      const mx = ((gx + 0.5) / gridW) * 60;
-
+  for (let r = 0; r < gh; r++) {
+    const my = (r / rows) * 30;
+    for (let c = 0; c < gw; c++) {
+      const mx = (c / cols) * 60;
       let weightSum = 0;
       let valueSum = 0;
       let exactVal: number | null = null;
@@ -208,20 +204,145 @@ function renderHeatmapLayer(
         const dx = mx - s.x;
         const dy = my - s.y;
         const distSq = dx * dx + dy * dy;
-        if (distSq < 0.0004) {
+        if (distSq < 0.0001) {
           exactVal = s.val;
           break;
         }
-        // Power p = 2.5 => dist^(-2.5) = (distSq + epsilonSq)^(-1.25)
         const d2 = distSq + epsilonSq;
-        const w = 1 / (d2 * Math.sqrt(Math.sqrt(d2)));
+        const w = 1 / Math.pow(d2, 1.1); // dist^(-2.2)
         weightSum += w;
         valueSum += w * s.val;
       }
 
-      const val = exactVal !== null ? exactVal : valueSum / weightSum;
-      const [r, g, b] = getThermalRgb(val, stops);
-      const idx = (gy * gridW + gx) * 4;
+      grid[r * gw + c] = exactVal !== null ? exactVal : valueSum / weightSum;
+    }
+  }
+
+  // Two light 3x3 binomial smoothing passes to eliminate sharp local kinks on isolines
+  for (let pass = 0; pass < 2; pass++) {
+    const next = new Float64Array(gw * gh);
+    for (let r = 0; r < gh; r++) {
+      const rUp = Math.max(0, r - 1);
+      const rDn = Math.min(gh - 1, r + 1);
+      for (let c = 0; c < gw; c++) {
+        const cLt = Math.max(0, c - 1);
+        const cRt = Math.min(gw - 1, c + 1);
+        const sum =
+          grid[rUp * gw + cLt] +
+          2 * grid[rUp * gw + c] +
+          grid[rUp * gw + cRt] +
+          2 * grid[r * gw + cLt] +
+          4 * grid[r * gw + c] +
+          2 * grid[r * gw + cRt] +
+          grid[rDn * gw + cLt] +
+          2 * grid[rDn * gw + c] +
+          grid[rDn * gw + cRt];
+        next[r * gw + c] = sum / 16;
+      }
+    }
+    grid = next;
+  }
+
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] < minVal) minVal = grid[i];
+    if (grid[i] > maxVal) maxVal = grid[i];
+  }
+
+  const span = maxVal - minVal;
+  const niceSteps = [0.5, 1, 2, 2.5, 3, 4, 5, 10];
+  let step = 2.5;
+  for (const candidate of niceSteps) {
+    if (span / candidate <= 8) {
+      step = candidate;
+      break;
+    }
+  }
+
+  const levels: number[] = [];
+  if (span >= 0.2) {
+    const firstLevel = Math.ceil((minVal + 0.05) / step) * step;
+    const lastLevel = Math.floor((maxVal - 0.05) / step) * step;
+    for (let lv = firstLevel; lv <= lastLevel + 1e-6; lv += step) {
+      levels.push(Math.round(lv * 100) / 100);
+    }
+  }
+
+  return { cols, rows, grid, minVal, maxVal, step, levels };
+}
+
+/**
+ * Render stepped translucent contour band fills inside clipped rink bounds
+ */
+function renderContourBandFills(
+  ctx: CanvasRenderingContext2D,
+  rinkX: number,
+  rinkY: number,
+  rinkW: number,
+  rinkH: number,
+  field: ScalarFieldData,
+  norm: NormalizedThresholds
+) {
+  const stops = getThermalColorStops(norm);
+  const { cols, rows, grid, levels, step } = field;
+  const gw = cols + 1;
+
+  // Build band representative colors (N levels -> N + 1 bands)
+  const bandColors: [number, number, number][] = [];
+  if (levels.length === 0) {
+    const avgVal = (field.minVal + field.maxVal) / 2;
+    bandColors.push(getThermalRgb(avgVal, stops));
+  } else {
+    bandColors.push(getThermalRgb(levels[0] - step * 0.5, stops));
+    for (let i = 0; i < levels.length - 1; i++) {
+      bandColors.push(getThermalRgb((levels[i] + levels[i + 1]) / 2, stops));
+    }
+    bandColors.push(getThermalRgb(levels[levels.length - 1] + step * 0.5, stops));
+  }
+
+  const outW = 730;
+  const outH = 365;
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = outW;
+  offCanvas.height = outH;
+  const offCtx = offCanvas.getContext('2d');
+  if (!offCtx) return;
+
+  const imgData = offCtx.createImageData(outW, outH);
+  const data = imgData.data;
+
+  for (let py = 0; py < outH; py++) {
+    const gy = ((py + 0.5) / outH) * rows;
+    const r0 = Math.min(rows - 1, Math.floor(gy));
+    const r1 = r0 + 1;
+    const ty = gy - r0;
+
+    for (let px = 0; px < outW; px++) {
+      const gx = ((px + 0.5) / outW) * cols;
+      const c0 = Math.min(cols - 1, Math.floor(gx));
+      const c1 = c0 + 1;
+      const tx = gx - c0;
+
+      const v00 = grid[r0 * gw + c0];
+      const v10 = grid[r0 * gw + c1];
+      const v01 = grid[r1 * gw + c0];
+      const v11 = grid[r1 * gw + c1];
+
+      const val =
+        v00 * (1 - tx) * (1 - ty) +
+        v10 * tx * (1 - ty) +
+        v01 * (1 - tx) * ty +
+        v11 * tx * ty;
+
+      let bandIdx = 0;
+      for (let k = 0; k < levels.length; k++) {
+        if (val >= levels[k]) bandIdx++;
+        else break;
+      }
+
+      const [r, g, b] = bandColors[bandIdx];
+      const idx = (py * outW + px) * 4;
       data[idx] = r;
       data[idx + 1] = g;
       data[idx + 2] = b;
@@ -232,10 +353,428 @@ function renderHeatmapLayer(
   offCtx.putImageData(imgData, 0, 0);
 
   ctx.save();
-  ctx.globalAlpha = 0.52;
+  ctx.globalAlpha = 0.42;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(offCanvas, rinkX, rinkY, rinkW, rinkH);
+  ctx.restore();
+}
+
+interface ContourSegment {
+  x1: number;
+  y1: number;
+  e1: string;
+  x2: number;
+  y2: number;
+  e2: string;
+  used: boolean;
+}
+
+interface ContourPolyline {
+  points: { x: number; y: number }[];
+  closed: boolean;
+}
+
+/**
+ * Marching Squares isoline extractor + topological edge chaining
+ */
+function extractContourPolylines(
+  field: ScalarFieldData,
+  level: number,
+  rinkW: number,
+  rinkH: number
+): ContourPolyline[] {
+  const { cols, rows, grid } = field;
+  const gw = cols + 1;
+  const segments: ContourSegment[] = [];
+  const edgeMap = new Map<string, ContourSegment[]>();
+
+  const registerSeg = (seg: ContourSegment) => {
+    segments.push(seg);
+    let list1 = edgeMap.get(seg.e1);
+    if (!list1) {
+      list1 = [];
+      edgeMap.set(seg.e1, list1);
+    }
+    list1.push(seg);
+
+    let list2 = edgeMap.get(seg.e2);
+    if (!list2) {
+      list2 = [];
+      edgeMap.set(seg.e2, list2);
+    }
+    list2.push(seg);
+  };
+
+  const interpT = (va: number, vb: number) => {
+    const denom = vb - va;
+    if (Math.abs(denom) < 1e-9) return 0.5;
+    return Math.max(0.01, Math.min(0.99, (level - va) / denom));
+  };
+
+  // Edge pairs per Marching Squares case (0..15): 0=top, 1=right, 2=bottom, 3=left
+  const caseTable: Record<number, [number, number][]> = {
+    1: [[3, 2]],
+    2: [[2, 1]],
+    3: [[3, 1]],
+    4: [[0, 1]],
+    6: [[0, 2]],
+    7: [[3, 0]],
+    8: [[0, 3]],
+    9: [[0, 2]],
+    11: [[0, 1]],
+    12: [[1, 3]],
+    13: [[1, 2]],
+    14: [[2, 3]],
+  };
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const v0 = grid[r * gw + c];
+      const v1 = grid[r * gw + c + 1];
+      const v2 = grid[(r + 1) * gw + c + 1];
+      const v3 = grid[(r + 1) * gw + c];
+
+      const mask =
+        (v0 >= level ? 8 : 0) |
+        (v1 >= level ? 4 : 0) |
+        (v2 >= level ? 2 : 0) |
+        (v3 >= level ? 1 : 0);
+
+      if (mask === 0 || mask === 15) continue;
+
+      let pairs: [number, number][];
+      if (mask === 5) {
+        const center = (v0 + v1 + v2 + v3) * 0.25;
+        pairs = center >= level ? [[0, 1], [3, 2]] : [[0, 3], [2, 1]];
+      } else if (mask === 10) {
+        const center = (v0 + v1 + v2 + v3) * 0.25;
+        pairs = center >= level ? [[0, 3], [1, 2]] : [[0, 1], [3, 2]];
+      } else {
+        pairs = caseTable[mask] || [];
+      }
+
+      const getEdgePt = (edge: number): { x: number; y: number; key: string } => {
+        switch (edge) {
+          case 0: {
+            const t = interpT(v0, v1);
+            return { x: ((c + t) / cols) * rinkW, y: (r / rows) * rinkH, key: `H:${r}:${c}` };
+          }
+          case 1: {
+            const t = interpT(v1, v2);
+            return { x: ((c + 1) / cols) * rinkW, y: ((r + t) / rows) * rinkH, key: `V:${r}:${c + 1}` };
+          }
+          case 2: {
+            const t = interpT(v3, v2);
+            return { x: ((c + t) / cols) * rinkW, y: ((r + 1) / rows) * rinkH, key: `H:${r + 1}:${c}` };
+          }
+          default: {
+            const t = interpT(v0, v3);
+            return { x: (c / cols) * rinkW, y: ((r + t) / rows) * rinkH, key: `V:${r}:${c}` };
+          }
+        }
+      };
+
+      for (const [eA, eB] of pairs) {
+        const pA = getEdgePt(eA);
+        const pB = getEdgePt(eB);
+        registerSeg({
+          x1: pA.x,
+          y1: pA.y,
+          e1: pA.key,
+          x2: pB.x,
+          y2: pB.y,
+          e2: pB.key,
+          used: false,
+        });
+      }
+    }
+  }
+
+  const polylines: ContourPolyline[] = [];
+
+  for (const startSeg of segments) {
+    if (startSeg.used) continue;
+    startSeg.used = true;
+
+    const pts: { x: number; y: number }[] = [
+      { x: startSeg.x1, y: startSeg.y1 },
+      { x: startSeg.x2, y: startSeg.y2 },
+    ];
+    let headEdge = startSeg.e1;
+    let tailEdge = startSeg.e2;
+
+    // Extend forward from tailEdge
+    while (true) {
+      const candidates = edgeMap.get(tailEdge);
+      const next = candidates?.find((s) => !s.used);
+      if (!next) break;
+      next.used = true;
+      if (next.e1 === tailEdge) {
+        pts.push({ x: next.x2, y: next.y2 });
+        tailEdge = next.e2;
+      } else {
+        pts.push({ x: next.x1, y: next.y1 });
+        tailEdge = next.e1;
+      }
+      if (tailEdge === headEdge) break;
+    }
+
+    let closed = tailEdge === headEdge;
+
+    // Extend backward from headEdge if open
+    if (!closed) {
+      while (true) {
+        const candidates = edgeMap.get(headEdge);
+        const prev = candidates?.find((s) => !s.used);
+        if (!prev) break;
+        prev.used = true;
+        if (prev.e1 === headEdge) {
+          pts.unshift({ x: prev.x2, y: prev.y2 });
+          headEdge = prev.e2;
+        } else {
+          pts.unshift({ x: prev.x1, y: prev.y1 });
+          headEdge = prev.e1;
+        }
+        if (headEdge === tailEdge) {
+          closed = true;
+          break;
+        }
+      }
+    }
+
+    if (closed && pts.length > 2) {
+      pts.pop(); // remove duplicate closing vertex
+    }
+
+    if (pts.length >= 4) {
+      // Subsample vertices to >= 9px spacing for extra-fluid quadratic curve smoothing
+      const simplified: { x: number; y: number }[] = [pts[0]];
+      for (let i = 1; i < pts.length - 1; i++) {
+        const last = simplified[simplified.length - 1];
+        const dx = pts[i].x - last.x;
+        const dy = pts[i].y - last.y;
+        if (dx * dx + dy * dy >= 81) {
+          simplified.push(pts[i]);
+        }
+      }
+      simplified.push(pts[pts.length - 1]);
+      if (simplified.length >= 3) {
+        polylines.push({ points: simplified, closed });
+      }
+    }
+  }
+
+  return polylines;
+}
+
+/**
+ * Draw crisp Marching Squares isolines with inline rotated mm labels (with line gap cutout)
+ */
+function renderContourIsolines(
+  ctx: CanvasRenderingContext2D,
+  rinkX: number,
+  rinkY: number,
+  rinkW: number,
+  rinkH: number,
+  cornerRadius: number,
+  scale: number,
+  field: ScalarFieldData,
+  points: PointLocation[]
+) {
+  if (field.levels.length === 0) return;
+
+  const contourCanvas = document.createElement('canvas');
+  contourCanvas.width = rinkW;
+  contourCanvas.height = rinkH;
+  const cCtx = contourCanvas.getContext('2d');
+  if (!cCtx) return;
+
+  // Clip isolines inside the rounded rink shape
+  cCtx.save();
+  cCtx.beginPath();
+  cCtx.roundRect(0, 0, rinkW, rinkH, cornerRadius);
+  cCtx.clip();
+
+  cCtx.strokeStyle = 'rgba(30, 58, 138, 0.82)'; // #1e3a8a crisp dark blue isoline
+  cCtx.lineWidth = 1.6;
+  cCtx.lineCap = 'round';
+  cCtx.lineJoin = 'round';
+
+  // Precompute point & value plaque collision areas in local rink coords [0..rinkW, 0..rinkH]
+  const pointColliders = points.map((p) => {
+    const px = p.x * scale;
+    const py = p.y * scale;
+    const tagY = py > rinkH - 45 ? py - 32 : py + 32;
+    return { px, py, tagY };
+  });
+
+  const isInsideRinkSafeMargin = (x: number, y: number): boolean => {
+    const m = 42;
+    if (x < m || x > rinkW - m || y < 28 || y > rinkH - 28) return false;
+    // Check rounded corners
+    const r = cornerRadius;
+    const cx = x < r ? r : x > rinkW - r ? rinkW - r : x;
+    const cy = y < r ? r : y > rinkH - r ? rinkH - r : y;
+    if (cx !== x && cy !== y) {
+      const dx = x - cx;
+      const dy = y - cy;
+      if (Math.sqrt(dx * dx + dy * dy) > r - 28) return false;
+    }
+    return true;
+  };
+
+  const collidesWithPoints = (x: number, y: number): boolean => {
+    for (const c of pointColliders) {
+      const dxC = x - c.px;
+      const dyC = y - c.py;
+      if (dxC * dxC + dyC * dyC < 38 * 38) return true;
+      if (Math.abs(x - c.px) < 54 && Math.abs(y - c.tagY) < 24) return true;
+    }
+    return false;
+  };
+
+  interface PlacedLabel {
+    x: number;
+    y: number;
+    angle: number;
+    text: string;
+    width: number;
+  }
+
+  const placedLabels: PlacedLabel[] = [];
+  cCtx.font = 'bold 12px system-ui, -apple-system, sans-serif';
+
+  for (const level of field.levels) {
+    const polylines = extractContourPolylines(field, level, rinkW, rinkH);
+    const labelText = level.toFixed(1);
+    const labelWidth = cCtx.measureText(labelText).width;
+
+    for (const poly of polylines) {
+      const pts = poly.points;
+      // Draw smooth quadratic midpoint Bezier curve
+      cCtx.beginPath();
+      if (poly.closed && pts.length >= 3) {
+        const startMx = (pts[pts.length - 1].x + pts[0].x) / 2;
+        const startMy = (pts[pts.length - 1].y + pts[0].y) / 2;
+        cCtx.moveTo(startMx, startMy);
+        for (let i = 0; i < pts.length; i++) {
+          const curr = pts[i];
+          const next = pts[(i + 1) % pts.length];
+          cCtx.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) / 2, (curr.y + next.y) / 2);
+        }
+        cCtx.closePath();
+      } else {
+        cCtx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length - 1; i++) {
+          const mx = (pts[i].x + pts[i + 1].x) / 2;
+          const my = (pts[i].y + pts[i + 1].y) / 2;
+          cCtx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+        }
+        const last = pts[pts.length - 1];
+        cCtx.lineTo(last.x, last.y);
+      }
+      cCtx.stroke();
+
+      // Compute arc length to decide label count (0 for short specks, 1–2 for substantial contours)
+      let totalLen = 0;
+      const cumLen: number[] = [0];
+      for (let i = 1; i < pts.length; i++) {
+        totalLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+        cumLen.push(totalLen);
+      }
+      if (totalLen < 95) continue;
+
+      const targetTargets = totalLen > 520 ? [0.28, 0.72] : [0.5];
+
+      for (const targetFrac of targetTargets) {
+        const targetDist = totalLen * targetFrac;
+        let bestIdx = -1;
+        let bestScore = Infinity;
+
+        // Search around target position for the flattest, unobstructed point
+        for (let i = 2; i < pts.length - 2; i++) {
+          const pt = pts[i];
+          if (!isInsideRinkSafeMargin(pt.x, pt.y)) continue;
+          if (collidesWithPoints(pt.x, pt.y)) continue;
+
+          // Avoid colliding with already placed isoline labels
+          const nearOtherLabel = placedLabels.some(
+            (lb) => Math.hypot(lb.x - pt.x, lb.y - pt.y) < 76
+          );
+          if (nearOtherLabel) continue;
+
+          // Local curvature penalty (dot product of incoming and outgoing segments)
+          const pPrev = pts[i - 2];
+          const pNext = pts[i + 2];
+          const v1x = pt.x - pPrev.x;
+          const v1y = pt.y - pPrev.y;
+          const v2x = pNext.x - pt.x;
+          const v2y = pNext.y - pt.y;
+          const l1 = Math.hypot(v1x, v1y) || 1;
+          const l2 = Math.hypot(v2x, v2y) || 1;
+          const cosA = (v1x * v2x + v1y * v2y) / (l1 * l2);
+          if (cosA < 0.75) continue; // skip sharp bends
+
+          const distScore = Math.abs(cumLen[i] - targetDist) / totalLen;
+          const curvePenalty = (1 - cosA) * 2.5;
+          const score = distScore + curvePenalty;
+          if (score < bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+
+        if (bestIdx !== -1) {
+          const pA = pts[bestIdx - 2];
+          const pB = pts[bestIdx + 2];
+          let angle = Math.atan2(pB.y - pA.y, pB.x - pA.x);
+          // Keep text right-side-up
+          if (angle > Math.PI / 2) angle -= Math.PI;
+          if (angle < -Math.PI / 2) angle += Math.PI;
+
+          placedLabels.push({
+            x: pts[bestIdx].x,
+            y: pts[bestIdx].y,
+            angle,
+            text: labelText,
+            width: labelWidth,
+          });
+        }
+      }
+    }
+  }
+
+  // Erase clean line gaps behind each placed label without disturbing the band fill beneath
+  cCtx.globalCompositeOperation = 'destination-out';
+  cCtx.fillStyle = '#000000';
+  for (const lb of placedLabels) {
+    cCtx.save();
+    cCtx.translate(lb.x, lb.y);
+    cCtx.rotate(lb.angle);
+    cCtx.beginPath();
+    cCtx.roundRect(-(lb.width + 10) / 2, -8, lb.width + 10, 16, 4);
+    cCtx.fill();
+    cCtx.restore();
+  }
+  cCtx.restore(); // restore clip & composite mode
+
+  // Composite crisp isolines onto main canvas
+  ctx.drawImage(contourCanvas, rinkX, rinkY);
+
+  // Draw crisp inline rotated numeric labels inside the cleared gaps
+  ctx.save();
+  ctx.font = 'bold 12px system-ui, -apple-system, sans-serif';
+  ctx.fillStyle = '#1e3a8a';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const lb of placedLabels) {
+    ctx.save();
+    ctx.translate(rinkX + lb.x, rinkY + lb.y);
+    ctx.rotate(lb.angle);
+    ctx.fillText(lb.text, 0, 0.5);
+    ctx.restore();
+  }
   ctx.restore();
 }
 
@@ -245,7 +784,8 @@ export async function generateArenaPng(
   measurements: Record<number, number>,
   dateStr: string,
   lang: Language = 'ru',
-  includeHeatmap: boolean = true
+  includeHeatmap: boolean = true,
+  rinkName?: string
 ): Promise<string> {
   const t = translations[lang] || translations.ru;
   const norm = normalizeThresholds(settings.thresholds);
@@ -270,7 +810,9 @@ export async function generateArenaPng(
   // Title
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 30px system-ui, -apple-system, sans-serif';
-  ctx.fillText(getLocalizedArenaName(settings.arenaName, lang), 50, 52);
+  const baseArenaTitle = getLocalizedArenaName(settings.arenaName, lang);
+  const fullHeaderTitle = rinkName ? `${baseArenaTitle} — ${rinkName}` : baseArenaTitle;
+  ctx.fillText(fullHeaderTitle, 50, 52);
 
   const subHeader =
     lang === 'lv'
@@ -324,13 +866,16 @@ export async function generateArenaPng(
   ctx.roundRect(rinkX, rinkY, rinkW, rinkH, cornerRadius);
   ctx.clip();
 
+  // Build IDW scalar field once when contour heatmap is enabled
+  const scalarField = includeHeatmap ? buildScalarField(points, measurements) : null;
+
   // Draw ice base
   ctx.fillStyle = iceGrad;
   ctx.fillRect(rinkX, rinkY, rinkW, rinkH);
 
-  // Draw IDW Thermal Heatmap layer clipped inside the rink (underneath rink markings)
-  if (includeHeatmap) {
-    renderHeatmapLayer(ctx, rinkX, rinkY, rinkW, rinkH, points, measurements, norm);
+  // Draw stepped translucent contour band fills inside the rink (underneath rink markings)
+  if (includeHeatmap && scalarField) {
+    renderContourBandFills(ctx, rinkX, rinkY, rinkW, rinkH, scalarField, norm);
   }
 
   // Ice faint grid / reflection lines
@@ -467,6 +1012,21 @@ export async function generateArenaPng(
   ctx.stroke();
 
   ctx.restore(); // restore clipping
+
+  // Draw Marching Squares isolines & inline rotated thickness labels over rink markings
+  if (includeHeatmap && scalarField) {
+    renderContourIsolines(
+      ctx,
+      rinkX,
+      rinkY,
+      rinkW,
+      rinkH,
+      cornerRadius,
+      scale,
+      scalarField,
+      points
+    );
+  }
 
   // Boards (Outer border + yellow kick-plate)
   ctx.save();
@@ -649,11 +1209,15 @@ export async function generateArenaPng(
   ctx.fillText(t.legend.toUpperCase(), 975, bottomY + 36);
 
   if (includeHeatmap) {
-    // Badge on right side of Legend header
+    // Badge on right side of Legend header (includes isoline step if available)
     ctx.fillStyle = '#64748b';
     ctx.font = '600 12px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(t.heatmapToggle, 1505, bottomY + 35);
+    const stepText =
+      scalarField && scalarField.levels.length > 0
+        ? ` • ${lang === 'lv' ? 'solis' : lang === 'en' ? 'step' : 'шаг'} ${scalarField.step} mm`
+        : '';
+    ctx.fillText(`${t.heatmapToggle}${stepText}`, 1505, bottomY + 35);
 
     // Continuous thermal gradient bar mapped to configured thresholds
     const barX = 975;

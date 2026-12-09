@@ -1,5 +1,13 @@
 import { openDB, IDBPDatabase } from 'idb';
-import { ArenaSettings, PointLocation, MeasurementSession, OfflineQueueItem } from '../types';
+import {
+  ArenaSettings,
+  PointLocation,
+  MeasurementSession,
+  OfflineQueueItem,
+  Venue,
+  RinkConfig,
+  UserRole,
+} from '../types';
 import { DEFAULT_SETTINGS, PRESET_STANDARD_25 } from '../data/defaultPoints';
 
 const DB_NAME = 'ice_thickness_db';
@@ -10,6 +18,11 @@ const LS_GOOGLE_SHEET_ID_KEY = 'ice_google_spreadsheet_id_persistent';
 const LS_GOOGLE_CLIENT_ID_KEY = 'ice_google_client_id_persistent';
 const LS_POINTS_VERSION_KEY = 'ice_points_layout_version';
 const CURRENT_POINTS_LAYOUT_VERSION = 'v2_25_points';
+
+const LS_VENUE_KEY = 'ice_venue_v1';
+const LS_USER_ROLE_KEY = 'ice_user_role_v1';
+const LS_ACTIVE_RINK_ID_KEY = 'ice_active_rink_id_v1';
+const LS_CACHED_RINKS_KEY = 'ice_cached_rinks_v1';
 
 interface IceThicknessSchema {
   settings: {
@@ -219,11 +232,16 @@ export async function savePoints(points: PointLocation[]): Promise<void> {
   await db.put('points', points, 'current_points');
 }
 
-// --- Active Session In-Progress Storage ---
-export async function loadActiveMeasurements(): Promise<Record<number, number>> {
+// --- Active Session In-Progress Storage (supports per-rink drafts) ---
+function getDraftStorageKey(rinkId?: string | null): string {
+  return rinkId ? `current_measurements_${rinkId}` : 'current_measurements';
+}
+
+export async function loadActiveMeasurements(rinkId?: string | null): Promise<Record<number, number>> {
   try {
     const db = await getDb();
-    const measurements = await db.get('active_session', 'current_measurements');
+    const key = getDraftStorageKey(rinkId);
+    const measurements = await db.get('active_session', key);
     return measurements || {};
   } catch (err) {
     console.warn('Could not load active measurements:', err);
@@ -231,19 +249,24 @@ export async function loadActiveMeasurements(): Promise<Record<number, number>> 
   }
 }
 
-export async function saveActiveMeasurements(measurements: Record<number, number>): Promise<void> {
+export async function saveActiveMeasurements(
+  measurements: Record<number, number>,
+  rinkId?: string | null
+): Promise<void> {
   try {
     const db = await getDb();
-    await db.put('active_session', measurements, 'current_measurements');
+    const key = getDraftStorageKey(rinkId);
+    await db.put('active_session', measurements, key);
   } catch (err) {
     console.warn('Could not save active measurements:', err);
   }
 }
 
-export async function clearActiveMeasurements(): Promise<void> {
+export async function clearActiveMeasurements(rinkId?: string | null): Promise<void> {
   try {
     const db = await getDb();
-    await db.delete('active_session', 'current_measurements');
+    const key = getDraftStorageKey(rinkId);
+    await db.delete('active_session', key);
   } catch (err) {
     console.warn('Could not clear active measurements:', err);
   }
@@ -317,15 +340,159 @@ export const getOfflineQueue = getSyncQueue;
 
 export async function saveActiveDraft(
   measurements: Record<number, number>,
-  sessionId?: string
+  _sessionId?: string,
+  rinkId?: string | null
 ): Promise<void> {
-  await saveActiveMeasurements(measurements);
+  await saveActiveMeasurements(measurements, rinkId);
 }
 
-export async function getActiveDraft(): Promise<{
+export async function getActiveDraft(rinkId?: string | null): Promise<{
   measurements: Record<number, number>;
   sessionId?: string;
 }> {
-  const measurements = await loadActiveMeasurements();
+  const measurements = await loadActiveMeasurements(rinkId);
   return { measurements };
+}
+
+// --- Venue, Role & Multi-Rink Config Persistence ---
+export function getVenueSync(): Venue | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(LS_VENUE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.spreadsheetId) {
+        return parsed as Venue;
+      }
+    }
+    // Backward compatibility: auto-migrate existing spreadsheetId from settings if available
+    const settings = getInitialSettingsSync();
+    if (settings.spreadsheetId) {
+      const migrated: Venue = {
+        venueId: 'venue_default',
+        venueName: settings.arenaName || DEFAULT_SETTINGS.arenaName,
+        spreadsheetId: settings.spreadsheetId,
+        clientId: settings.googleClientId || '',
+      };
+      localStorage.setItem(LS_VENUE_KEY, JSON.stringify(migrated));
+      return migrated;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+export function saveVenueSync(venue: Venue): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(LS_VENUE_KEY, JSON.stringify(venue));
+    if (venue.spreadsheetId) {
+      localStorage.setItem(LS_GOOGLE_SHEET_ID_KEY, venue.spreadsheetId.trim());
+    }
+    if (venue.clientId !== undefined) {
+      localStorage.setItem(LS_GOOGLE_CLIENT_ID_KEY, venue.clientId.trim());
+    }
+    // Keep ArenaSettings in sync
+    const current = getInitialSettingsSync();
+    const updated: ArenaSettings = {
+      ...current,
+      arenaName: venue.venueName || current.arenaName,
+      spreadsheetId: venue.spreadsheetId || current.spreadsheetId,
+      googleClientId: venue.clientId || current.googleClientId,
+    };
+    persistSettingsToLocalStorage(updated);
+    getDb()
+      .then((db) => db.put('settings', updated, 'current_settings'))
+      .catch(() => {});
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearVenueSync(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(LS_VENUE_KEY);
+    localStorage.removeItem(LS_ACTIVE_RINK_ID_KEY);
+    localStorage.removeItem(LS_CACHED_RINKS_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getUserRoleSync(): UserRole {
+  if (typeof window === 'undefined') return 'admin';
+  try {
+    const cachedEmail =
+      (
+        localStorage.getItem('ice_gsi_user_email') ||
+        sessionStorage.getItem('ice_gsi_user_email') ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+    if (cachedEmail) {
+      return cachedEmail === 'starijz@gmail.com' ? 'admin' : 'operator';
+    }
+    const val = localStorage.getItem(LS_USER_ROLE_KEY);
+    if (val === 'operator' || val === 'admin') return val;
+  } catch {
+    // Ignore
+  }
+  return 'admin';
+}
+
+export function setUserRoleSync(role: UserRole): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(LS_USER_ROLE_KEY, role);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getActiveRinkIdSync(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return localStorage.getItem(LS_ACTIVE_RINK_ID_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveRinkIdSync(rinkId: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (rinkId) {
+      localStorage.setItem(LS_ACTIVE_RINK_ID_KEY, rinkId);
+    } else {
+      localStorage.removeItem(LS_ACTIVE_RINK_ID_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function getCachedRinksSync(): RinkConfig[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(LS_CACHED_RINKS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+export function saveCachedRinksSync(rinks: RinkConfig[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(LS_CACHED_RINKS_KEY, JSON.stringify(rinks));
+  } catch {
+    // Ignore
+  }
 }

@@ -23,7 +23,10 @@ import {
   Globe,
   FileSpreadsheet,
   Menu,
-  X
+  X,
+  Share2,
+  Layers,
+  Sun,
 } from 'lucide-react';
 
 import {
@@ -31,9 +34,18 @@ import {
   BleConnectionStatus,
   MeasurementSession,
   PointLocation,
+  RinkConfig,
   SessionStatistics,
+  UserRole,
+  Venue,
 } from './types';
-import { DEFAULT_POINTS, DEFAULT_SETTINGS, getLocalizedArenaName } from './data/defaultPoints';
+import {
+  DEFAULT_POINTS,
+  DEFAULT_SETTINGS,
+  DEFAULT_THRESHOLDS,
+  getLocalizedArenaName,
+} from './data/defaultPoints';
+import { FMC_27_LAYOUT } from './config/fmc27';
 import {
   initDatabase,
   getSettings,
@@ -47,15 +59,31 @@ import {
   getOfflineQueue,
   saveActiveDraft,
   getActiveDraft,
+  getVenueSync,
+  saveVenueSync,
+  clearVenueSync,
+  getUserRoleSync,
+  setUserRoleSync,
+  getActiveRinkIdSync,
+  setActiveRinkIdSync,
+  getCachedRinksSync,
+  saveCachedRinksSync,
 } from './db/indexedDb';
 import { bleCaliper } from './services/bleCaliper';
 import {
+  DEFAULT_GOOGLE_CLIENT_ID,
+  SheetsAccessError,
   syncSessionToGoogleSheets,
   processOfflineSyncQueue,
   getCachedToken,
   getCachedUserEmail,
   fetchUserEmail,
   formatSessionDateTime,
+  extractSpreadsheetId,
+  isPrimaryAdminEmail,
+  resolveSheetTitle,
+  readRinksFromConfig,
+  upsertRinkInConfig,
 } from './services/googleSheets';
 
 import { HockeyRink } from './components/HockeyRink';
@@ -68,6 +96,9 @@ import { ExportModal } from './components/ExportModal';
 import { HistoryModal } from './components/HistoryModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { GemRedGuideModal } from './components/GemRedGuideModal';
+import { VenueSetupModal, VenueSetupMode } from './components/VenueSetupModal';
+import { RinkSelectModal } from './components/RinkSelectModal';
+import { InviteModal } from './components/InviteModal';
 import { useWakeLock } from './hooks/useWakeLock';
 import { useLanguage } from './i18n/LanguageContext';
 import { Language } from './i18n/translations';
@@ -102,6 +133,12 @@ export default function App() {
   const [settings, setSettingsState] = useState<ArenaSettings>(() => getInitialSettingsSync());
   const [points, setPointsState] = useState<PointLocation[]>(DEFAULT_POINTS);
   const [sessions, setSessionsState] = useState<MeasurementSession[]>([]);
+
+  // --- Venue, Role & Multi-Rink State ---
+  const [venue, setVenueState] = useState<Venue | null>(() => getVenueSync());
+  const [userRole, setUserRoleState] = useState<UserRole>(() => getUserRoleSync());
+  const [rinks, setRinksState] = useState<RinkConfig[]>(() => getCachedRinksSync());
+  const [activeRinkId, setActiveRinkIdState] = useState<string | null>(() => getActiveRinkIdSync());
 
   // --- Active Session State ---
   const [measurements, setMeasurements] = useState<Record<number, number>>({});
@@ -144,6 +181,14 @@ export default function App() {
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isGemRedGuideOpen, setIsGemRedGuideOpen] = useState(false);
+  const [isVenueSetupOpen, setIsVenueSetupOpen] = useState(false);
+  const [venueSetupMode, setVenueSetupMode] = useState<VenueSetupMode>('create_venue');
+  const [joinParams, setJoinParams] = useState<{ sheetId: string; clientId: string }>({
+    sheetId: '',
+    clientId: '',
+  });
+  const [isRinkSelectOpen, setIsRinkSelectOpen] = useState(false);
+  const [isInviteOpen, setIsInviteOpen] = useState(false);
   const [editRinkMode, setEditRinkMode] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -153,10 +198,54 @@ export default function App() {
   const hidBufferRef = useRef<string>('');
   const hidCommitTimerRef = useRef<any>(null);
 
+  const isAdmin = userRole === 'admin';
+
+  // Active rinks visible to current role
+  const visibleRinks = useMemo(
+    () => (isAdmin ? rinks : rinks.filter((r) => r.isActive)),
+    [rinks, isAdmin]
+  );
+
+  // Active rink lookup
+  const activeRink = useMemo(() => {
+    if (visibleRinks.length === 0) return null;
+    return (
+      visibleRinks.find((r) => r.rinkId === activeRinkId) ||
+      visibleRinks.find((r) => r.isActive) ||
+      visibleRinks[0] ||
+      null
+    );
+  }, [visibleRinks, activeRinkId]);
+
+  // Effective points & thresholds derived from active rink (or legacy fallback)
+  const effectivePoints = useMemo(
+    () => (activeRink && activeRink.points.length > 0 ? activeRink.points : points),
+    [activeRink, points]
+  );
+
+  const effectiveThresholds = useMemo(
+    () => (activeRink ? activeRink.thresholds : settings.thresholds),
+    [activeRink, settings.thresholds]
+  );
+
+  const effectiveSettings = useMemo<ArenaSettings>(
+    () => ({
+      ...settings,
+      arenaName: venue?.venueName || settings.arenaName,
+      spreadsheetId: venue?.spreadsheetId || settings.spreadsheetId,
+      googleClientId: venue?.clientId || settings.googleClientId,
+      thresholds: effectiveThresholds,
+    }),
+    [settings, venue, effectiveThresholds]
+  );
+
   // Active point lookup
   const activePoint = useMemo(
-    () => points.find((p) => Number(p.number) === Number(activePointNumber)) || points[0] || null,
-    [points, activePointNumber]
+    () =>
+      effectivePoints.find((p) => Number(p.number) === Number(activePointNumber)) ||
+      effectivePoints[0] ||
+      null,
+    [effectivePoints, activePointNumber]
   );
 
   // Show notification helper
@@ -165,13 +254,36 @@ export default function App() {
     setTimeout(() => setNotification(null), duration);
   };
 
+  // Sync user role strictly with authenticated Google email (starijz@gmail.com = admin, others = operator)
+  const syncRoleWithEmail = useCallback((email: string | null) => {
+    if (!email) return;
+    const nextRole: UserRole = isPrimaryAdminEmail(email) ? 'admin' : 'operator';
+    setUserRoleSync(nextRole);
+    setUserRoleState(nextRole);
+    if (nextRole === 'operator') {
+      setEditRinkMode(false);
+      setIsPointsAdminOpen(false);
+      setIsInviteOpen(false);
+    }
+  }, []);
+
+  const handleAuthChange = useCallback(
+    (email: string | null) => {
+      setHasGoogleToken(!!getCachedToken());
+      setGoogleUserEmail(email);
+      syncRoleWithEmail(email);
+    },
+    [syncRoleWithEmail]
+  );
+
   // Sync offline queue to Google Sheets
   const triggerQueueSync = useCallback(async () => {
     const token = getCachedToken();
-    if (!token || !settings.spreadsheetId) return;
+    const targetSheetId = effectiveSettings.spreadsheetId;
+    if (!token || !targetSheetId) return;
 
     try {
-      const res = await processOfflineSyncQueue(points, settings.spreadsheetId, token);
+      const res = await processOfflineSyncQueue(effectivePoints, targetSheetId, token);
       const queue = await getOfflineQueue();
       setOfflineQueueCount(queue.length);
       if (res.processed > 0) {
@@ -182,9 +294,80 @@ export default function App() {
     } catch (e) {
       console.warn('Sync queue attempt failed:', e);
     }
-  }, [settings, points, t.syncSuccess]);
+  }, [effectiveSettings.spreadsheetId, effectivePoints, t.syncSuccess]);
 
-  // 1. Initial Load & Setup (runs strictly once on component mount)
+  // Refresh Rinks from Config sheet
+  const refreshConfigFromSheets = useCallback(
+    async (overrideVenue?: Venue, showToast = true) => {
+      const targetVenue = overrideVenue || venue;
+      const token = getCachedToken();
+      if (!targetVenue?.spreadsheetId || !token) return;
+
+      try {
+        const { venueTitle, rinks: fetchedRinks } = await readRinksFromConfig(
+          targetVenue.spreadsheetId,
+          token
+        );
+
+        if (venueTitle && !targetVenue.venueName) {
+          const updatedVenue = { ...targetVenue, venueName: venueTitle };
+          setVenueState(updatedVenue);
+          saveVenueSync(updatedVenue);
+        }
+
+        setRinksState(fetchedRinks);
+        saveCachedRinksSync(fetchedRinks);
+
+        const activeOnes = fetchedRinks.filter((r) => r.isActive);
+        const currentRinkId = getActiveRinkIdSync();
+        if (
+          activeOnes.length > 0 &&
+          (!currentRinkId || !activeOnes.some((r) => r.rinkId === currentRinkId))
+        ) {
+          const firstId = activeOnes[0].rinkId;
+          setActiveRinkIdState(firstId);
+          setActiveRinkIdSync(firstId);
+        }
+
+        if (showToast) {
+          notify('success', t.configSynced);
+        }
+      } catch (err: any) {
+        if (err instanceof SheetsAccessError && err.status === 403 && userRole === 'operator') {
+          setJoinParams({
+            sheetId: targetVenue.spreadsheetId,
+            clientId: targetVenue.clientId || '',
+          });
+          setVenueSetupMode('operator_join');
+          setIsVenueSetupOpen(true);
+        } else if (showToast) {
+          notify('error', err?.message || String(err));
+        }
+      }
+    },
+    [venue, userRole, t.configSynced]
+  );
+
+  // Switch Active Rink without re-auth
+  const handleSelectRink = useCallback(
+    async (rinkId: string) => {
+      setActiveRinkIdState(rinkId);
+      setActiveRinkIdSync(rinkId);
+      setEditRinkMode(false);
+
+      const targetRink = rinks.find((r) => r.rinkId === rinkId);
+      if (targetRink && targetRink.points.length > 0) {
+        setActivePointNumber(Number(targetRink.points[0].number));
+      }
+
+      const draft = await getActiveDraft(rinkId);
+      setMeasurements(draft.measurements || {});
+      setCurrentSessionId(`sess_${Date.now()}`);
+    },
+    [rinks]
+  );
+
+  // 1. Initial Load, /join URL parsing & Setup (runs strictly once on component mount)
   useEffect(() => {
     setIsBleSupported(bleCaliper.isSupported());
 
@@ -197,21 +380,106 @@ export default function App() {
         const loadedPoints = await getPoints();
         if (loadedPoints && loadedPoints.length > 0) {
           setPointsState(loadedPoints);
-          setActivePointNumber((current) => {
-            if (current !== null && loadedPoints.some((p) => Number(p.number) === Number(current))) {
-              return current;
-            }
-            return Number(loadedPoints[0].number);
-          });
         }
 
         const loadedSessions = await getAllSessions();
         setSessionsState(loadedSessions);
 
-        const draft = await getActiveDraft();
-        if (draft && draft.measurements && Object.keys(draft.measurements).length > 0) {
-          setMeasurements(draft.measurements);
-          if (draft.sessionId) setCurrentSessionId(draft.sessionId);
+        // Parse /join?sheetId=...&clientId=...
+        const urlParams = new URLSearchParams(window.location.search);
+        const joinSheetParam = extractSpreadsheetId(urlParams.get('sheetId') || '');
+        const joinClientParam = (urlParams.get('clientId') || '').trim();
+        const isJoinRoute =
+          window.location.pathname === '/join' || !!joinSheetParam;
+
+        if (isJoinRoute && joinSheetParam) {
+          const resolvedClientId =
+            joinClientParam || loadedSettings?.googleClientId || DEFAULT_GOOGLE_CLIENT_ID || '';
+          const joinedVenue: Venue = {
+            venueId: `venue_${joinSheetParam.slice(0, 12)}`,
+            venueName: loadedSettings?.arenaName || 'Ледовая арена',
+            spreadsheetId: joinSheetParam,
+            clientId: resolvedClientId,
+          };
+          const cachedEmailForJoin = getCachedUserEmail();
+          const initialJoinRole: UserRole = cachedEmailForJoin
+            ? isPrimaryAdminEmail(cachedEmailForJoin)
+              ? 'admin'
+              : 'operator'
+            : 'operator';
+          saveVenueSync(joinedVenue);
+          setVenueState(joinedVenue);
+          setUserRoleSync(initialJoinRole);
+          setUserRoleState(initialJoinRole);
+          saveCachedRinksSync([]);
+          setRinksState([]);
+          setActiveRinkIdSync(null);
+          setActiveRinkIdState(null);
+
+          // Clean /join URL cleanly without reloading
+          window.history.replaceState({}, '', '/');
+
+          setJoinParams({ sheetId: joinSheetParam, clientId: resolvedClientId });
+          setVenueSetupMode('operator_join');
+          setIsVenueSetupOpen(true);
+        } else {
+          // Standard startup
+          const existingVenue = getVenueSync();
+          const savedRinkId = getActiveRinkIdSync();
+          const cachedRinks = getCachedRinksSync();
+
+          if (cachedRinks.length > 0) {
+            setRinksState(cachedRinks);
+          }
+
+          const draft = await getActiveDraft(savedRinkId);
+          if (draft && draft.measurements && Object.keys(draft.measurements).length > 0) {
+            setMeasurements(draft.measurements);
+            if (draft.sessionId) setCurrentSessionId(draft.sessionId);
+          }
+
+          if (!existingVenue) {
+            setVenueSetupMode('create_venue');
+            setIsVenueSetupOpen(true);
+          } else {
+            const token = getCachedToken();
+            if (token && navigator.onLine) {
+              readRinksFromConfig(existingVenue.spreadsheetId, token)
+                .then(({ venueTitle, rinks: freshRinks }) => {
+                  if (venueTitle && (!existingVenue.venueName || existingVenue.venueName === 'Ледовая арена')) {
+                    const updated = { ...existingVenue, venueName: venueTitle };
+                    saveVenueSync(updated);
+                    setVenueState(updated);
+                  }
+                  setRinksState(freshRinks);
+                  saveCachedRinksSync(freshRinks);
+                  const activeOnes = freshRinks.filter((r) => r.isActive);
+                  if (activeOnes.length > 0) {
+                    if (!savedRinkId || !activeOnes.some((r) => r.rinkId === savedRinkId)) {
+                      setActiveRinkIdState(activeOnes[0].rinkId);
+                      setActiveRinkIdSync(activeOnes[0].rinkId);
+                      if (activeOnes.length > 1) {
+                        setIsRinkSelectOpen(true);
+                      }
+                    }
+                  }
+                })
+                .catch((err) => {
+                  if (
+                    err instanceof SheetsAccessError &&
+                    err.status === 403 &&
+                    getUserRoleSync() === 'operator'
+                  ) {
+                    setJoinParams({
+                      sheetId: existingVenue.spreadsheetId,
+                      clientId: existingVenue.clientId || '',
+                    });
+                    setVenueSetupMode('operator_join');
+                    setIsVenueSetupOpen(true);
+                  }
+                });
+            }
+          }
         }
 
         const queue = await getOfflineQueue();
@@ -222,9 +490,13 @@ export default function App() {
           const cachedEm = getCachedUserEmail();
           if (cachedEm) {
             setGoogleUserEmail(cachedEm);
+            syncRoleWithEmail(cachedEm);
           } else {
             fetchUserEmail(token).then((em) => {
-              if (em) setGoogleUserEmail(em);
+              if (em) {
+                setGoogleUserEmail(em);
+                syncRoleWithEmail(em);
+              }
             });
           }
         }
@@ -284,12 +556,12 @@ export default function App() {
 
   // Next and Prev point handlers
   const handleNextPoint = useCallback(() => {
-    setActivePointNumber((prev) => nextNumberBySort(prev, points));
-  }, [points]);
+    setActivePointNumber((prev) => nextNumberBySort(prev, effectivePoints));
+  }, [effectivePoints]);
 
   const handlePrevPoint = useCallback(() => {
-    setActivePointNumber((prev) => prevNumberBySort(prev, points));
-  }, [points]);
+    setActivePointNumber((prev) => prevNumberBySort(prev, effectivePoints));
+  }, [effectivePoints]);
 
   // Handle point selection & manual input modal opening
   const handleSelectPoint = useCallback((pointNum: number) => {
@@ -311,7 +583,7 @@ export default function App() {
 
       setMeasurements((prev) => {
         const next = { ...prev, [numKey]: roundedVal };
-        saveActiveDraft(next, currentSessionId);
+        saveActiveDraft(next, currentSessionId, activeRink?.rinkId);
         return next;
       });
 
@@ -320,10 +592,12 @@ export default function App() {
       }
 
       if (shouldAdvance) {
-        setActivePointNumber((prev) => nextNumberBySort(prev !== null ? prev : numKey, points));
+        setActivePointNumber((prev) =>
+          nextNumberBySort(prev !== null ? prev : numKey, effectivePoints)
+        );
       }
     },
-    [soundEnabled, currentSessionId, points]
+    [soundEnabled, currentSessionId, effectivePoints, activeRink?.rinkId]
   );
 
   // BLE Caliper callbacks
@@ -375,12 +649,13 @@ export default function App() {
   // Handle measurement arriving from GemRed Bluetooth HID Caliper
   const handleHidMeasurement = useCallback(
     (valMm: number) => {
-      const targetPoint = activePointNumber ?? (points[0] ? Number(points[0].number) : 1);
+      const targetPoint =
+        activePointNumber ?? (effectivePoints[0] ? Number(effectivePoints[0].number) : 1);
       setLastHidValue(valMm);
       applyMeasurement(targetPoint, valMm, autoAdvance);
       notify('success', `GemRed: ${valMm.toFixed(2)} mm → №${targetPoint}`, 2500);
     },
-    [activePointNumber, points, applyMeasurement, autoAdvance]
+    [activePointNumber, effectivePoints, applyMeasurement, autoAdvance]
   );
 
   // Global keydown listener for Bluetooth HID Caliper (GemRed sends digits + Enter/Tab)
@@ -414,7 +689,15 @@ export default function App() {
         return;
       }
 
-      if (isSettingsOpen || isPointsAdminOpen || isManualInputOpen || isGemRedGuideOpen) {
+      if (
+        isSettingsOpen ||
+        isPointsAdminOpen ||
+        isManualInputOpen ||
+        isGemRedGuideOpen ||
+        isVenueSetupOpen ||
+        isRinkSelectOpen ||
+        isInviteOpen
+      ) {
         return;
       }
 
@@ -445,6 +728,9 @@ export default function App() {
     isPointsAdminOpen,
     isManualInputOpen,
     isGemRedGuideOpen,
+    isVenueSetupOpen,
+    isRinkSelectOpen,
+    isInviteOpen,
   ]);
 
   // Connect BLE Caliper
@@ -499,7 +785,7 @@ export default function App() {
     setMeasurements((prev) => {
       const next = { ...prev };
       delete next[activePointNumber];
-      saveActiveDraft(next, currentSessionId);
+      saveActiveDraft(next, currentSessionId, activeRink?.rinkId);
       return next;
     });
   };
@@ -511,8 +797,8 @@ export default function App() {
       setMeasurements({});
       const newSessId = `sess_${Date.now()}`;
       setCurrentSessionId(newSessId);
-      saveActiveDraft({}, newSessId);
-      if (points[0]) setActivePointNumber(points[0].number);
+      saveActiveDraft({}, newSessId, activeRink?.rinkId);
+      if (effectivePoints[0]) setActivePointNumber(effectivePoints[0].number);
       notify('info', t.sessionStarted);
     }
   };
@@ -532,6 +818,10 @@ export default function App() {
 
     setIsSaving(true);
     const now = new Date();
+    const yearStr = now.getFullYear().toString();
+    const targetSheetName = activeRink
+      ? resolveSheetTitle(activeRink.sheetNamePattern, yearStr, activeRink.rinkName)
+      : undefined;
 
     let activeEmail = googleUserEmail || getCachedUserEmail() || undefined;
     if (!activeEmail) {
@@ -553,9 +843,12 @@ export default function App() {
       id: currentSessionId,
       timestamp: now.toISOString(),
       formattedDate: getFormattedDate(),
-      arenaName: getLocalizedArenaName(settings.arenaName, lang),
+      arenaName: getLocalizedArenaName(effectiveSettings.arenaName, lang),
+      rinkId: activeRink?.rinkId,
+      rinkName: activeRink?.rinkName,
+      targetSheetName,
       measurements: { ...measurements },
-      pointsConfig: [...points],
+      pointsConfig: [...effectivePoints],
       userEmail: activeEmail,
       syncedToGoogleSheets: false,
     };
@@ -565,11 +858,17 @@ export default function App() {
       await saveSession(newSession);
 
       // 2. Try sync with Google Sheets
-      const syncRes = await syncSessionToGoogleSheets(newSession, points, settings.spreadsheetId);
+      const syncRes = await syncSessionToGoogleSheets(
+        newSession,
+        effectivePoints,
+        effectiveSettings.spreadsheetId,
+        undefined,
+        targetSheetName
+      );
       if (syncRes.success) {
         newSession.syncedToGoogleSheets = true;
         await saveSession(newSession);
-        notify('success', t.syncSuccess);
+        notify('success', syncRes.message || t.syncSuccess);
       } else if (syncRes.queuedLocally) {
         const queue = await getOfflineQueue();
         setOfflineQueueCount(queue.length);
@@ -582,7 +881,7 @@ export default function App() {
       const updated = await getAllSessions();
       setSessionsState(updated);
       // Reset draft
-      saveActiveDraft({}, `sess_${Date.now()}`);
+      saveActiveDraft({}, `sess_${Date.now()}`, activeRink?.rinkId);
     } catch (e: any) {
       notify('error', `${t.syncError}: ${e.message || e}`);
     } finally {
@@ -590,22 +889,102 @@ export default function App() {
     }
   };
 
-  // Update Points coords from rink drag/click
+  // Save/update an entire Rink config (Admin)
+  const handleSaveRink = async (updatedRink: RinkConfig) => {
+    const nextRinks = rinks.some((r) => r.rinkId === updatedRink.rinkId)
+      ? rinks.map((r) => (r.rinkId === updatedRink.rinkId ? updatedRink : r))
+      : [...rinks, updatedRink];
+
+    setRinksState(nextRinks);
+    saveCachedRinksSync(nextRinks);
+
+    // If active rink was archived, switch to another active rink if any
+    if (updatedRink.rinkId === activeRinkId && !updatedRink.isActive && !isAdmin) {
+      const nextActive = nextRinks.find((r) => r.isActive);
+      setActiveRinkIdState(nextActive?.rinkId || null);
+      setActiveRinkIdSync(nextActive?.rinkId || null);
+    }
+
+    const token = getCachedToken();
+    if (venue?.spreadsheetId && token) {
+      try {
+        await upsertRinkInConfig(venue.spreadsheetId, updatedRink, token);
+        notify('success', t.rinkSavedToConfig);
+      } catch (err: any) {
+        notify('error', `${t.syncError}: ${err?.message || err}`);
+      }
+    } else {
+      notify('success', t.pointsUpdated);
+    }
+  };
+
+  // Add a brand new Rink (Admin) with FMC-27 default layout & default thresholds
+  const handleAddRink = async (rinkNameInput: string) => {
+    const cleanName = rinkNameInput.trim();
+    if (!cleanName) return;
+    const sanitizedPatternName = cleanName.replace(/\s+/g, '');
+    const newRink: RinkConfig = {
+      rinkId: `rink_${Date.now()}`,
+      rinkName: cleanName,
+      sheetNamePattern: `{year}_${sanitizedPatternName || 'Rink'}`,
+      points: FMC_27_LAYOUT.map((p) => ({ ...p })),
+      thresholds: { ...DEFAULT_THRESHOLDS },
+      isActive: true,
+    };
+
+    const nextRinks = [...rinks, newRink];
+    setRinksState(nextRinks);
+    saveCachedRinksSync(nextRinks);
+    setActiveRinkIdState(newRink.rinkId);
+    setActiveRinkIdSync(newRink.rinkId);
+    setMeasurements({});
+    if (newRink.points[0]) setActivePointNumber(newRink.points[0].number);
+
+    const token = getCachedToken();
+    if (venue?.spreadsheetId && token) {
+      try {
+        await upsertRinkInConfig(venue.spreadsheetId, newRink, token);
+        notify('success', t.rinkSavedToConfig);
+      } catch (err: any) {
+        notify('error', `${t.syncError}: ${err?.message || err}`);
+      }
+    } else {
+      notify('success', t.rinkSavedToConfig);
+    }
+  };
+
+  // Update Points coords from rink drag/click (Admin only)
   const handleUpdatePointCoords = (pointId: string, x: number, y: number) => {
-    const updated = points.map((p) => (p.id === pointId ? { ...p, x, y } : p));
-    setPointsState(updated);
-    savePoints(updated);
+    if (!isAdmin) return;
+    const updated = effectivePoints.map((p) => (p.id === pointId ? { ...p, x, y } : p));
+    if (activeRink) {
+      handleSaveRink({ ...activeRink, points: updated });
+    } else {
+      setPointsState(updated);
+      savePoints(updated);
+    }
   };
 
   // Save modified settings
   const handleSaveSettings = async (newSettings: ArenaSettings) => {
     setSettingsState(newSettings);
     await saveSettings(newSettings);
+    if (venue) {
+      const updatedVenue: Venue = {
+        ...venue,
+        venueName: newSettings.arenaName || venue.venueName,
+        spreadsheetId: newSettings.spreadsheetId || venue.spreadsheetId,
+        clientId: newSettings.googleClientId || venue.clientId,
+      };
+      setVenueState(updatedVenue);
+      saveVenueSync(updatedVenue);
+    }
     setHasGoogleToken(!!getCachedToken());
+    setGoogleUserEmail(getCachedUserEmail());
     notify('success', t.settingsSaved);
   };
 
-  // Save modified points list
+  // Save modified points list (standalone fallback when no Config rink is active)
   const handleSavePoints = async (newPoints: PointLocation[]) => {
     setPointsState(newPoints);
     await savePoints(newPoints);
@@ -618,7 +997,10 @@ export default function App() {
   // Load session from history
   const handleLoadSession = (session: MeasurementSession) => {
     setMeasurements({ ...session.measurements });
-    if (session.pointsConfig && session.pointsConfig.length > 0) {
+    if (session.rinkId && rinks.some((r) => r.rinkId === session.rinkId)) {
+      setActiveRinkIdState(session.rinkId);
+      setActiveRinkIdSync(session.rinkId);
+    } else if (session.pointsConfig && session.pointsConfig.length > 0 && !activeRink) {
       setPointsState(session.pointsConfig);
     }
     setCurrentSessionId(session.id);
@@ -635,7 +1017,13 @@ export default function App() {
 
   // Resync specific session
   const handleResyncSession = async (session: MeasurementSession) => {
-    const res = await syncSessionToGoogleSheets(session, points, settings.spreadsheetId);
+    const res = await syncSessionToGoogleSheets(
+      session,
+      session.pointsConfig && session.pointsConfig.length > 0 ? session.pointsConfig : effectivePoints,
+      effectiveSettings.spreadsheetId,
+      undefined,
+      session.targetSheetName
+    );
     if (res.success) {
       session.syncedToGoogleSheets = true;
       await saveSession(session);
@@ -647,6 +1035,74 @@ export default function App() {
     }
   };
 
+  // Handle Venue Setup / Operator Join completion
+  const handleVenueSetupComplete = async (result: {
+    venue: Venue;
+    rinks: RinkConfig[];
+    role: UserRole;
+    initialRinkId?: string;
+  }) => {
+    const cachedEmail = getCachedUserEmail();
+    const finalRole: UserRole = cachedEmail
+      ? isPrimaryAdminEmail(cachedEmail)
+        ? 'admin'
+        : 'operator'
+      : result.role;
+
+    saveVenueSync(result.venue);
+    setVenueState(result.venue);
+    setUserRoleSync(finalRole);
+    setUserRoleState(finalRole);
+    if (finalRole === 'operator') {
+      setEditRinkMode(false);
+      setIsPointsAdminOpen(false);
+      setIsInviteOpen(false);
+    }
+    saveCachedRinksSync(result.rinks);
+    setRinksState(result.rinks);
+
+    const updatedSettings: ArenaSettings = {
+      ...settings,
+      arenaName: result.venue.venueName,
+      spreadsheetId: result.venue.spreadsheetId,
+      googleClientId: result.venue.clientId || settings.googleClientId,
+    };
+    setSettingsState(updatedSettings);
+    await saveSettings(updatedSettings);
+
+    setHasGoogleToken(!!getCachedToken());
+    setGoogleUserEmail(cachedEmail);
+    setIsVenueSetupOpen(false);
+
+    const activeOnes = result.rinks.filter((r) => r.isActive);
+    const chosenId = result.initialRinkId || activeOnes[0]?.rinkId || null;
+    if (chosenId) {
+      await handleSelectRink(chosenId);
+    }
+
+    if (finalRole === 'operator' || activeOnes.length > 1) {
+      setIsRinkSelectOpen(true);
+    }
+  };
+
+  // Disconnect from current Venue
+  const handleLeaveVenue = () => {
+    clearVenueSync();
+    setVenueState(null);
+    setRinksState([]);
+    setActiveRinkIdState(null);
+    const cachedEmail = getCachedUserEmail();
+    const nextRole: UserRole = cachedEmail
+      ? isPrimaryAdminEmail(cachedEmail)
+        ? 'admin'
+        : 'operator'
+      : 'admin';
+    setUserRoleSync(nextRole);
+    setUserRoleState(nextRole);
+    setVenueSetupMode('create_venue');
+    setIsVenueSetupOpen(true);
+  };
+
   // Calculate Statistics
   const stats: SessionStatistics = useMemo(() => {
     const values: number[] = Object.values(measurements).filter(
@@ -656,7 +1112,7 @@ export default function App() {
     if (count === 0) {
       return {
         count: 0,
-        totalPoints: points.length,
+        totalPoints: effectivePoints.length,
         min: null,
         max: null,
         avg: null,
@@ -689,8 +1145,8 @@ export default function App() {
         maxPoint = pNum;
       }
       if (
-        numVal >= settings.thresholds.warningMin &&
-        numVal <= settings.thresholds.warningMax
+        numVal >= effectiveThresholds.warningMin &&
+        numVal <= effectiveThresholds.warningMax
       ) {
         optimalCount++;
       }
@@ -702,7 +1158,7 @@ export default function App() {
 
     return {
       count,
-      totalPoints: points.length,
+      totalPoints: effectivePoints.length,
       min: Math.round(min * 100) / 100,
       max: Math.round(max * 100) / 100,
       avg: Math.round(avg * 100) / 100,
@@ -711,7 +1167,7 @@ export default function App() {
       maxPoint,
       optimalPercentage,
     };
-  }, [measurements, points, settings.thresholds]);
+  }, [measurements, effectivePoints, effectiveThresholds]);
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col selection:bg-sky-500 selection:text-white">
@@ -720,22 +1176,65 @@ export default function App() {
         <div className="max-w-7xl mx-auto">
           {/* Main Top Line: Brand on Left, Primary Save + Mobile Menu on Right */}
           <div className="flex items-center justify-between gap-2">
-            {/* Brand & Arena Name */}
+            {/* Brand, Arena Name & Rink Switcher */}
             <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
               <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-sky-600 flex items-center justify-center text-white shadow-md shadow-sky-600/30 shrink-0">
                 <Zap className="w-5 h-5" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 sm:gap-2">
-                  <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white truncate max-w-[130px] xs:max-w-[180px] sm:max-w-xs">
-                    {getLocalizedArenaName(settings.arenaName, lang)}
+                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                  <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white truncate max-w-[120px] xs:max-w-[170px] sm:max-w-[220px]">
+                    {getLocalizedArenaName(effectiveSettings.arenaName, lang)}
                   </h1>
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300 uppercase shrink-0">
-                    30×60 m
-                  </span>
+
+                  {/* Active Rink Selector Dropdown (switches without re-auth) */}
+                  {visibleRinks.length > 0 && activeRink ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <select
+                        value={activeRink.rinkId}
+                        onChange={(e) => handleSelectRink(e.target.value)}
+                        title={t.switchRink}
+                        className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-200 border border-sky-200 dark:border-sky-800 cursor-pointer focus:outline-none"
+                      >
+                        {visibleRinks.map((r) => (
+                          <option key={r.rinkId} value={r.rinkId}>
+                            {r.rinkName}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setIsRinkSelectOpen(true)}
+                        title={t.selectRinkTitle}
+                        className="p-1 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-slate-800 transition"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300 uppercase shrink-0">
+                      30×60 m
+                    </span>
+                  )}
+
+                  {isWakeLockActive && (
+                    <span
+                      title="Экран не гаснет, данные принимаются"
+                      className="hidden md:inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                    >
+                      <Sun className="w-3 h-3 text-amber-500" />
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
-                  <span className="hidden md:inline">PWA • BLE •</span>
+                  <span
+                    className={`hidden md:inline font-bold ${
+                      isAdmin ? 'text-sky-600 dark:text-sky-400' : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {isAdmin ? t.roleAdmin : t.roleOperator}
+                  </span>
+                  <span className="hidden md:inline">•</span>
                   <span className="flex items-center gap-1">
                     {isOnline ? (
                       <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
@@ -753,7 +1252,7 @@ export default function App() {
                     onClick={() => setIsSettingsOpen(true)}
                     className="flex items-center gap-1 hover:underline text-left cursor-pointer"
                     title={
-                      settings.spreadsheetId
+                      effectiveSettings.spreadsheetId
                         ? hasGoogleToken
                           ? googleUserEmail
                             ? `${t.authorizedAs}: ${googleUserEmail}`
@@ -763,7 +1262,7 @@ export default function App() {
                     }
                   >
                     <FileSpreadsheet className="w-3 h-3" />
-                    {settings.spreadsheetId ? (
+                    {effectiveSettings.spreadsheetId ? (
                       hasGoogleToken ? (
                         <span
                           className={
@@ -874,15 +1373,29 @@ export default function App() {
                   )}
                 </button>
 
-                {/* Points Config Button */}
-                <button
-                  onClick={() => setIsPointsAdminOpen(true)}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
-                  title={t.points}
-                >
-                  <MapPin className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                  <span>{t.points} ({points.length})</span>
-                </button>
+                {/* Admin-only: Points & Rink Config Button */}
+                {isAdmin && (
+                  <button
+                    onClick={() => setIsPointsAdminOpen(true)}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition"
+                    title={t.points}
+                  >
+                    <MapPin className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                    <span>{t.points} ({effectivePoints.length})</span>
+                  </button>
+                )}
+
+                {/* Admin-only: Invite Operator Button */}
+                {isAdmin && venue && (
+                  <button
+                    onClick={() => setIsInviteOpen(true)}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 transition"
+                    title={t.inviteTitle}
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>{t.inviteBtn}</span>
+                  </button>
+                )}
 
                 {/* Settings Button */}
                 <button
@@ -940,13 +1453,25 @@ export default function App() {
               )}
             </button>
 
-            <button
-              onClick={() => setIsPointsAdminOpen(true)}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 shrink-0 transition"
-            >
-              <MapPin className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-              <span>{t.points} ({points.length})</span>
-            </button>
+            {isAdmin && (
+              <button
+                onClick={() => setIsPointsAdminOpen(true)}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 shrink-0 transition"
+              >
+                <MapPin className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                <span>{t.points} ({effectivePoints.length})</span>
+              </button>
+            )}
+
+            {isAdmin && venue && (
+              <button
+                onClick={() => setIsInviteOpen(true)}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0 transition"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>{t.inviteBtn}</span>
+              </button>
+            )}
 
             <button
               onClick={() => setIsSettingsOpen(true)}
@@ -983,15 +1508,41 @@ export default function App() {
                   <span>{t.history} ({sessions.length})</span>
                 </button>
 
+                {isAdmin && (
+                  <button
+                    onClick={() => {
+                      setIsPointsAdminOpen(true);
+                      setIsMobileMenuOpen(false);
+                    }}
+                    className="flex items-center gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 text-left active:scale-95 transition"
+                  >
+                    <MapPin className="w-4 h-4 text-emerald-500" />
+                    <span>{t.points} ({effectivePoints.length})</span>
+                  </button>
+                )}
+
+                {isAdmin && venue && (
+                  <button
+                    onClick={() => {
+                      setIsInviteOpen(true);
+                      setIsMobileMenuOpen(false);
+                    }}
+                    className="flex items-center gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 text-left active:scale-95 transition"
+                  >
+                    <Share2 className="w-4 h-4 text-indigo-500" />
+                    <span>{t.inviteBtn}</span>
+                  </button>
+                )}
+
                 <button
                   onClick={() => {
-                    setIsPointsAdminOpen(true);
+                    setIsRinkSelectOpen(true);
                     setIsMobileMenuOpen(false);
                   }}
                   className="flex items-center gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 text-left active:scale-95 transition"
                 >
-                  <MapPin className="w-4 h-4 text-emerald-500" />
-                  <span>{t.points} ({points.length})</span>
+                  <Layers className="w-4 h-4 text-sky-500" />
+                  <span>{t.switchRink}</span>
                 </button>
 
                 <button
@@ -1080,13 +1631,13 @@ export default function App() {
           onClearActivePoint={handleClearActivePoint}
           onPrevPoint={handlePrevPoint}
           onNextPoint={handleNextPoint}
-          hasPrev={activePointNumber !== null && points.length > 0}
-          hasNext={activePointNumber !== null && points.length > 0}
+          hasPrev={activePointNumber !== null && effectivePoints.length > 0}
+          hasNext={activePointNumber !== null && effectivePoints.length > 0}
           autoAdvance={autoAdvance}
           onToggleAutoAdvance={setAutoAdvance}
           soundEnabled={soundEnabled}
           onToggleSound={setSoundEnabled}
-          thresholds={settings.thresholds}
+          thresholds={effectiveThresholds}
           isBleSupported={isBleSupported}
           isWakeLockActive={isWakeLockActive}
           isWakeLockSupported={isWakeLockSupported}
@@ -1099,28 +1650,30 @@ export default function App() {
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                {t.rinkSchemeTitle}
+                {activeRink ? `${activeRink.rinkName} — ${t.rinkSchemeTitle}` : t.rinkSchemeTitle}
               </h2>
               <span className="text-xs text-slate-400">
                 ({t.clickToSelect})
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setEditRinkMode(!editRinkMode)}
-                className={`px-3 py-1 rounded-xl text-xs font-semibold border transition ${
-                  editRinkMode
-                    ? 'bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950 dark:text-amber-200'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-transparent'
-                }`}
-              >
-                {editRinkMode ? `✓ ${t.movePointsMode}` : t.movePointsMode}
-              </button>
-            </div>
+            {isAdmin && (
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setEditRinkMode(!editRinkMode)}
+                  className={`px-3 py-1 rounded-xl text-xs font-semibold border transition ${
+                    editRinkMode
+                      ? 'bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950 dark:text-amber-200'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-transparent'
+                  }`}
+                >
+                  {editRinkMode ? `✓ ${t.movePointsMode}` : t.movePointsMode}
+                </button>
+              </div>
+            )}
           </div>
 
-          {editRinkMode && (
+          {isAdmin && editRinkMode && (
             <div className="mb-3 p-2.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-xl text-xs text-amber-800 dark:text-amber-300">
               ⚡ {t.clickToMove} №{activePointNumber}.
             </div>
@@ -1128,26 +1681,27 @@ export default function App() {
 
           {/* Scalable SVG Ice Rink */}
           <HockeyRink
-            points={points}
+            points={effectivePoints}
             measurements={measurements}
             activePointNumber={activePointNumber}
             onSelectPoint={handleSelectPoint}
             onOpenManualInput={handleOpenManualInput}
-            thresholds={settings.thresholds}
-            editMode={editRinkMode}
+            thresholds={effectiveThresholds}
+            editMode={isAdmin && editRinkMode}
             onUpdatePointCoords={handleUpdatePointCoords}
           />
         </div>
 
         {/* 3. SESSION METRICS & THRESHOLD LEGEND */}
-        <SessionStats stats={stats} thresholds={settings.thresholds} />
+        <SessionStats stats={stats} thresholds={effectiveThresholds} />
       </main>
 
       {/* --- FOOTER --- */}
       <footer className="mt-auto border-t border-slate-200 dark:border-slate-800 py-4 px-4 bg-white/50 dark:bg-slate-900/50 text-xs text-slate-500 text-center">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
           <div>
-            {getLocalizedArenaName(settings.arenaName, lang)} • 30×60 m
+            {getLocalizedArenaName(effectiveSettings.arenaName, lang)}
+            {activeRink ? ` • ${activeRink.rinkName}` : ''} • 30×60 m
           </div>
           <div className="flex items-center gap-3">
             <button
@@ -1167,7 +1721,7 @@ export default function App() {
         isOpen={isManualInputOpen}
         onClose={() => setIsManualInputOpen(false)}
         point={activePoint}
-        points={points}
+        points={effectivePoints}
         measurements={measurements}
         onSelectPoint={handleSelectPoint}
         initialValue={
@@ -1182,8 +1736,8 @@ export default function App() {
         onClearPoint={handleClearActivePoint}
         onPrevPoint={handlePrevPoint}
         onNextPoint={handleNextPoint}
-        hasPrev={activePointNumber !== null && points.length > 0}
-        hasNext={activePointNumber !== null && points.length > 0}
+        hasPrev={activePointNumber !== null && effectivePoints.length > 0}
+        hasNext={activePointNumber !== null && effectivePoints.length > 0}
       />
 
       <SettingsModal
@@ -1193,31 +1747,46 @@ export default function App() {
           setHasGoogleToken(!!getCachedToken());
           setGoogleUserEmail(getCachedUserEmail());
         }}
-        settings={settings}
+        settings={effectiveSettings}
         onSaveSettings={handleSaveSettings}
+        userRole={userRole}
+        venue={venue}
+        onOpenVenueSetup={() => {
+          setVenueSetupMode('create_venue');
+          setIsVenueSetupOpen(true);
+        }}
+        onRefreshConfig={() => refreshConfigFromSheets(undefined, true)}
+        onLeaveVenue={handleLeaveVenue}
+        onAuthChange={handleAuthChange}
       />
 
       <PointsAdminModal
         isOpen={isPointsAdminOpen}
         onClose={() => setIsPointsAdminOpen(false)}
-        points={points}
+        points={effectivePoints}
         onSavePoints={handleSavePoints}
+        activeRink={activeRink}
+        allRinks={rinks}
+        onSelectRink={handleSelectRink}
+        onSaveRink={handleSaveRink}
+        onAddRink={handleAddRink}
       />
 
       <ExportModal
         isOpen={isExportOpen}
         onClose={() => setIsExportOpen(false)}
-        settings={settings}
-        points={points}
+        settings={effectiveSettings}
+        points={effectivePoints}
         measurements={measurements}
         dateStr={getFormattedDate()}
+        rinkName={activeRink?.rinkName}
       />
 
       <HistoryModal
         isOpen={isHistoryOpen}
         onClose={() => setIsHistoryOpen(false)}
         sessions={sessions}
-        points={points}
+        points={effectivePoints}
         onLoadSession={handleLoadSession}
         onDeleteSession={handleDeleteSession}
         onResyncSession={handleResyncSession}
@@ -1228,6 +1797,47 @@ export default function App() {
         onClose={() => setIsGemRedGuideOpen(false)}
         onTestMeasurement={handleHidMeasurement}
         onTryWebBle={handleConnectBle}
+      />
+
+      <VenueSetupModal
+        isOpen={isVenueSetupOpen}
+        mode={venueSetupMode}
+        onClose={() => setIsVenueSetupOpen(false)}
+        initialSheetId={
+          venueSetupMode === 'operator_join'
+            ? joinParams.sheetId || venue?.spreadsheetId || ''
+            : venue?.spreadsheetId || ''
+        }
+        initialClientId={
+          venueSetupMode === 'operator_join'
+            ? joinParams.clientId || venue?.clientId || effectiveSettings.googleClientId
+            : venue?.clientId || effectiveSettings.googleClientId
+        }
+        initialVenueName={venue?.venueName}
+        canClose={venueSetupMode === 'create_venue' || rinks.length > 0}
+        onComplete={handleVenueSetupComplete}
+      />
+
+      <RinkSelectModal
+        isOpen={isRinkSelectOpen}
+        onClose={() => setIsRinkSelectOpen(false)}
+        venue={venue}
+        rinks={rinks}
+        activeRinkId={activeRink?.rinkId || activeRinkId}
+        userRole={userRole}
+        sessions={sessions}
+        onSelectRink={handleSelectRink}
+        onAddRink={isAdmin ? handleAddRink : undefined}
+        onRestoreRink={isAdmin ? (rink) => handleSaveRink({ ...rink, isActive: true }) : undefined}
+        onRefreshConfig={() => refreshConfigFromSheets(undefined, true)}
+        onOpenInvite={isAdmin ? () => setIsInviteOpen(true) : undefined}
+        canClose={visibleRinks.length > 0}
+      />
+
+      <InviteModal
+        isOpen={isInviteOpen}
+        onClose={() => setIsInviteOpen(false)}
+        venue={venue}
       />
     </div>
   );
